@@ -526,6 +526,46 @@ input:-webkit-autofill:active {
   white-space: nowrap;
 }
 
+.track-link,
+.now-link {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-link {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.now-link:hover,
+.track-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.now-title.now-link {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 560;
+}
+
+.now-artist.now-link {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.album-track-link {
+  max-width: 130px;
+}
+
 .track-duration {
   min-width: 46px;
   padding: 5px 8px;

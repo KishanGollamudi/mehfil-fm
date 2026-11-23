@@ -12,13 +12,20 @@ const HEADERS = {
   'Connection': 'keep-alive',
 };
 
-const SEARCH_API = 'https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0';
-const SONG_API = 'https://www.jiosaavn.com/api.php?__call=song.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0';
-const DES_KEY = Buffer.from('38346591', 'utf8');
-const ID_REGEX = /^[-_a-zA-Z0-9]+$/;
+const BASE = 'https://www.jiosaavn.com/api.php';
+const SEARCH_API = `${BASE}?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0`;
+const SONG_API   = `${BASE}?__call=song.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0`;
+const DES_KEY    = Buffer.from('38346591', 'utf8');
+const ID_REGEX   = /^[-_a-zA-Z0-9]+$/;
+
 const SEARCH_CACHE_TTL_MS = 30_000;
+const CATALOG_CACHE_TTL_MS = 5 * 60_000;
+
 const searchCache = new Map();
-const trackCache = new Map();
+const trackCache  = new Map();
+const catalogCache = new Map();
+
+// ── Text helpers ──────────────────────────────────────────────────────────────
 
 function decodeHtml(value) {
   return String(value || '')
@@ -36,6 +43,12 @@ function cleanText(value) {
   return decodeHtml(value).replace(/\u0026/gi, '&').replace(/\u0027/g, "'").trim();
 }
 
+function img500(raw) {
+  return cleanText(raw || '').replace(/150x150|50x50|100x100/g, '500x500');
+}
+
+// ── DES decrypt ───────────────────────────────────────────────────────────────
+
 function decryptMediaUrl(encryptedUrl) {
   if (typeof encryptedUrl !== 'string' || !encryptedUrl.trim()) return '';
   try {
@@ -44,8 +57,6 @@ function decryptMediaUrl(encryptedUrl) {
     try {
       decipher = crypto.createDecipheriv('des-ecb', DES_KEY, null);
     } catch {
-      // OpenSSL 3 can disable legacy DES; the available 3DES provider with
-      // the same key repeated is equivalent to single-DES ECB.
       decipher = crypto.createDecipheriv('des-ede3', Buffer.concat([DES_KEY, DES_KEY, DES_KEY]), null);
     }
     decipher.setAutoPadding(true);
@@ -59,37 +70,93 @@ function decryptMediaUrl(encryptedUrl) {
   }
 }
 
-function artworkUrl(song, more = {}) {
-  const raw = more.image || song.image || '';
-  return cleanText(raw)
-    .replace(/150x150|50x50/g, '500x500');
-}
+// ── Normalizers ───────────────────────────────────────────────────────────────
 
 function normalizeTrack(song) {
   if (!song || !song.id) return null;
   const more = song.more_info || song.moreInfo || {};
   const encryptedUrl = more.encrypted_media_url || song.encrypted_media_url;
-  const directUrl = more.media_url || song.media_url;
+  const directUrl    = more.media_url || song.media_url;
   const decryptedUrl = decryptMediaUrl(encryptedUrl);
   const audioUrl = cleanText(decryptedUrl || directUrl || '')
     .replace(/_96\.mp4|_160\.mp4/g, '_320.mp4');
   if (!audioUrl) return null;
 
-  const coverArt = artworkUrl(song, more);
-  const artist = cleanText(more.singers || more.music || song.subtitle || 'Unknown Artist');
+  const coverArt = img500(more.image || song.image || '');
+  const artist   = cleanText(more.singers || more.music || song.subtitle || 'Unknown Artist');
+  const albumId  = cleanText(more.album_id || '');
+  const artistId = cleanText(
+    more.artistMap?.primary_artists?.[0]?.id ||
+    more.artist_id ||
+    more.primary_artists_id ||
+    '',
+  );
   return {
     id: String(song.id),
     title: cleanText(song.title || song.name || 'Unknown Track'),
     artist,
+    artistId,
     album: cleanText(more.album || song.album || ''),
+    albumId,
     duration: Number(more.duration || song.duration || 0) || 0,
     coverArt,
     audioUrl,
-    // Compatibility fields used by the existing frontend and playlist storage.
     videoId: String(song.id),
     thumbnail: coverArt,
   };
 }
+
+function normalizeAlbum(album) {
+  if (!album || !album.id) return null;
+  const more = album.more_info || album.moreInfo || {};
+  const artists = cleanText(
+    more.artistMap?.primary_artists?.map((a) => a.name).join(', ') ||
+    more.music || album.subtitle || '',
+  );
+  const primaryArtistId = more.artistMap?.primary_artists?.[0]?.id || more.primary_artists_id || '';
+  return {
+    id: String(album.id),
+    title: cleanText(album.title || album.name || ''),
+    subtitle: cleanText(album.subtitle || ''),
+    year: Number(more.year || more.release_date?.slice(0, 4) || 0) || 0,
+    artwork: img500(album.image || ''),
+    primaryArtists: artists,
+    primaryArtistId: String(primaryArtistId),
+    songCount: Number(more.song_count || 0) || 0,
+    songs: [],
+  };
+}
+
+function normalizeArtist(artist) {
+  const id = artist?.artistId || artist?.artist_id || artist?.id;
+  if (!id) return null;
+  return {
+    id: String(id),
+    name: cleanText(artist.name || ''),
+    image: img500(artist.image || ''),
+    followerCount: Number(artist.follower_count || artist.followerCount || 0) || 0,
+    bio: cleanText(Array.isArray(artist.bio) ? (artist.bio[0]?.text || '') : (artist.bio || '')),
+    topSongs: [],
+    topAlbums: [],
+    singles: [],
+  };
+}
+
+function normalizePlaylist(pl) {
+  const id = pl?.id || pl?.listid;
+  if (!id) return null;
+  const more = pl.more_info || pl.moreInfo || {};
+  return {
+    id: String(id),
+    title: cleanText(pl.title || pl.name || pl.listname || ''),
+    subtitle: cleanText(pl.subtitle || ''),
+    artwork: img500(pl.image || ''),
+    songCount: Number(more.song_count || pl.song_count || 0) || 0,
+    songs: [],
+  };
+}
+
+// ── HTTP ──────────────────────────────────────────────────────────────────────
 
 async function fetchJson(url) {
   let lastError;
@@ -108,15 +175,49 @@ async function fetchJson(url) {
   throw lastError;
 }
 
+function getCached(key) {
+  const entry = catalogCache.get(key);
+  if (entry && entry.expiresAt > Date.now()) return entry.value;
+  if (entry) catalogCache.delete(key);
+  return null;
+}
+
+function setCached(key, value) {
+  catalogCache.set(key, { value, expiresAt: Date.now() + CATALOG_CACHE_TTL_MS });
+  return value;
+}
+
+function resultItems(payload, keys) {
+  if (Array.isArray(payload)) return payload;
+  const nestedArray = (value, depth = 0) => {
+    if (Array.isArray(value)) return value;
+    if (!value || typeof value !== 'object' || depth >= 3) return null;
+    for (const key of ['data', 'results', 'items', 'songs', 'albums', 'artists', 'playlists', 'charts', 'topSongs', 'top_songs', 'topAlbums', 'top_albums', 'singles']) {
+      const result = nestedArray(value[key], depth + 1);
+      if (result) return result;
+    }
+    return null;
+  };
+  for (const key of keys) {
+    const result = nestedArray(payload?.[key]);
+    if (result) return result;
+  }
+  return [];
+}
+
+// ── Track cache ───────────────────────────────────────────────────────────────
+
 function cacheTrack(track) {
   if (track) trackCache.set(track.id, { track, expiresAt: Date.now() + 10 * 60_000 });
 }
+
+// ── Public API ────────────────────────────────────────────────────────────────
 
 async function search(query, limit = 10) {
   if (typeof query !== 'string' || !query.trim()) throw new TypeError('Search query must not be empty');
   const normalizedQuery = query.trim();
   const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
-  const cacheKey = `${normalizedQuery}|${safeLimit}`;
+  const cacheKey = `search|${normalizedQuery}|${safeLimit}`;
   const cached = searchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.results;
   if (cached) searchCache.delete(cacheKey);
@@ -129,6 +230,149 @@ async function search(query, limit = 10) {
   results.forEach(cacheTrack);
   searchCache.set(cacheKey, { results, expiresAt: SEARCH_CACHE_TTL_MS + Date.now() });
   return results;
+}
+
+async function searchAll(query) {
+  if (typeof query !== 'string' || !query.trim()) throw new TypeError('Search query must not be empty');
+  const q = query.trim();
+  const cacheKey = `searchAll|${q}`;
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const [songsPayload, albumsPayload, artistsPayload, playlistsPayload] = await Promise.all([
+    fetchJson(`${BASE}?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=20&p=1`),
+    fetchJson(`${BASE}?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
+    fetchJson(`${BASE}?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
+    fetchJson(`${BASE}?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
+  ]);
+
+  const rawSongs = resultItems(songsPayload, ['results', 'songs']);
+  const songs = rawSongs.map(normalizeTrack).filter(Boolean);
+  songs.forEach(cacheTrack);
+
+  const rawAlbums = resultItems(albumsPayload, ['albums']);
+  const albums = rawAlbums.map(normalizeAlbum).filter(Boolean);
+
+  const rawArtists = resultItems(artistsPayload, ['artists']);
+  const artists = rawArtists.map(normalizeArtist).filter(Boolean);
+
+  const rawPlaylists = resultItems(playlistsPayload, ['playlists']);
+  const playlists = rawPlaylists.map(normalizePlaylist).filter(Boolean);
+
+  const topQuery = songs[0]
+    ? { ...songs[0], type: 'song' }
+    : albums[0]
+      ? { ...albums[0], type: 'album' }
+      : artists[0]
+        ? { ...artists[0], type: 'artist' }
+        : playlists[0]
+          ? { ...playlists[0], type: 'playlist' }
+          : null;
+  const result = { topQuery, songs, albums, artists, playlists };
+  return setCached(cacheKey, result);
+}
+
+async function getHomeFeed() {
+  const cacheKey = 'home';
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const [launch, charts] = await Promise.all([
+    fetchJson(`${BASE}?__call=webapi.getLaunchData&_format=json&_marker=0&api_version=4&ctx=web6dot0`),
+    fetchJson(`${BASE}?__call=content.getCharts&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1`),
+  ]);
+
+  const trendingAlbums = resultItems(launch, ['new_albums', 'albums'])
+    .concat(resultItems(launch.trending, ['albums']))
+    .map(normalizeAlbum).filter(Boolean).slice(0, 12);
+
+  const topCharts = resultItems(charts, ['data', 'charts', 'playlists'])
+    .map(normalizePlaylist).filter(Boolean).slice(0, 10);
+
+  const curatedPlaylists = resultItems(launch, ['top_playlists', 'featured_playlists', 'playlists'])
+    .map(normalizePlaylist).filter(Boolean).slice(0, 12);
+
+  const feed = { trendingAlbums, topCharts, curatedPlaylists };
+  return setCached(cacheKey, feed);
+}
+
+async function getAlbumById(id) {
+  if (typeof id !== 'string' || !id) throw new TypeError('Invalid album ID');
+  const cacheKey = `album|${id}`;
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const payload = await fetchJson(
+    `${BASE}?__call=content.getAlbumDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&albumid=${encodeURIComponent(id)}`,
+  );
+  const album = normalizeAlbum(payload);
+  if (!album) throw new Error('Album not found');
+
+  const rawSongs = resultItems(payload, ['songs', 'list']);
+  album.songs = rawSongs.map(normalizeTrack).filter(Boolean);
+  album.songs.forEach(cacheTrack);
+
+  return setCached(cacheKey, album);
+}
+
+async function getArtistById(id) {
+  if (typeof id !== 'string' || !id) throw new TypeError('Invalid artist ID');
+  const cacheKey = `artist|${id}`;
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const payload = await fetchJson(
+    `${BASE}?__call=artist.getArtistPageDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&artistId=${encodeURIComponent(id)}&n_song=10&n_album=9&page=0`,
+  );
+  const artist = normalizeArtist(payload);
+  if (!artist) throw new Error('Artist not found');
+
+  artist.topSongs = resultItems(payload, ['topSongs', 'top_songs'])
+    .map(normalizeTrack).filter(Boolean);
+  artist.topSongs.forEach(cacheTrack);
+
+  artist.topAlbums = resultItems(payload, ['topAlbums', 'top_albums'])
+    .map(normalizeAlbum).filter(Boolean);
+
+  artist.singles = resultItems(payload, ['singles'])
+    .map(normalizeAlbum).filter(Boolean);
+
+  return setCached(cacheKey, artist);
+}
+
+async function getPlaylistById(id) {
+  if (typeof id !== 'string' || !id) throw new TypeError('Invalid playlist ID');
+  const cacheKey = `playlist|${id}`;
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const payload = await fetchJson(
+    `${BASE}?__call=playlist.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&listid=${encodeURIComponent(id)}`,
+  );
+  const pl = normalizePlaylist(payload);
+  if (!pl) throw new Error('Playlist not found');
+
+  pl.songs = resultItems(payload, ['songs', 'list'])
+    .map(normalizeTrack).filter(Boolean);
+  pl.songs.forEach(cacheTrack);
+
+  return setCached(cacheKey, pl);
+}
+
+async function getRecommendations(songId) {
+  if (typeof songId !== 'string' || !ID_REGEX.test(songId)) throw new TypeError('Invalid song ID');
+  const cacheKey = `radio|${songId}`;
+  const hit = getCached(cacheKey);
+  if (hit) return hit;
+
+  const payload = await fetchJson(
+    `${BASE}?__call=reco.getreco&_format=json&_marker=0&api_version=4&ctx=web6dot0&pid=${encodeURIComponent(songId)}&n=20`,
+  );
+  const songs = Array.isArray(payload) ? payload : (payload?.songs || []);
+  const tracks = songs.map(normalizeTrack).filter(Boolean);
+  tracks.forEach(cacheTrack);
+
+  return setCached(cacheKey, tracks);
 }
 
 async function resolveSong(id) {
@@ -153,6 +397,12 @@ async function resolveAudioUrl(id) {
 
 module.exports = {
   search,
+  searchAll,
+  getHomeFeed,
+  getAlbumById,
+  getArtistById,
+  getPlaylistById,
+  getRecommendations,
   resolveSong,
   resolveAudioUrl,
   decryptMediaUrl,

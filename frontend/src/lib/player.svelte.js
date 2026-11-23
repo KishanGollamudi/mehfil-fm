@@ -29,6 +29,8 @@ class AudioPlayer {
   initialized = false;
   _skipping = false;
   _consecutiveErrors = 0;
+  queueExtensionPending = false;
+  getRecommendations = null;
 
   initAudioChain(audioEl) {
     if (!audioEl || this.initialized) return;
@@ -187,7 +189,7 @@ class AudioPlayer {
     if (!this.queue.length) return;
     const nextIndex = this.currentIndex + 1;
     if (nextIndex < this.queue.length) void this.playTrack(nextIndex);
-    else this.skip();
+    else void this.extendQueue();
   }
 
   _skipInternal() {
@@ -197,7 +199,39 @@ class AudioPlayer {
     }
     const nextIndex = this.currentIndex + 1;
     if (nextIndex < this.queue.length) void this.playTrack(nextIndex);
-    else this.skip();
+    else void this.extendQueue();
+  }
+
+  async extendQueue() {
+    if (this.queueExtensionPending) return;
+    if (!this.getRecommendations || !this.currentTrack) {
+      this.skip();
+      return;
+    }
+
+    this.queueExtensionPending = true;
+    const seen = new Set(this.queue.map((track) => track.videoId));
+    try {
+      const recommendations = await this.getRecommendations(this.currentTrack.videoId);
+      const additions = recommendations.filter((track) => {
+        if (!track?.videoId || seen.has(track.videoId)) return false;
+        seen.add(track.videoId);
+        return true;
+      });
+      if (!additions.length) {
+        this.skip();
+        return;
+      }
+
+      const nextIndex = this.queue.length;
+      this.queue = [...this.queue, ...additions];
+      await this.playTrack(nextIndex);
+    } catch {
+      this.errorMessage = 'Unable to load radio recommendations.';
+      this.skip();
+    } finally {
+      this.queueExtensionPending = false;
+    }
   }
 
   prev() {

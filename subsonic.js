@@ -4,7 +4,10 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const db = require('./db');
-const { isValidSongId, resolveAudioUrl, resolveSong, search } = require('./jiosaavn');
+const {
+  isValidSongId, resolveAudioUrl, resolveSong, search, searchAll, getHomeFeed,
+  getAlbumById, getArtistById,
+} = require('./jiosaavn');
 const themes = require('./themes');
 
 const VERSION = '1.16.1';
@@ -120,24 +123,24 @@ function findTheme(id) {
   return themes.find((theme) => theme.id === id);
 }
 
-function asSong(track, albumId, albumName) {
+function asSong(track, albumId = track.albumId, albumName = track.album, index = 1, year = 0) {
   const artistName = track.artist || 'Unknown Artist';
   const title = track.title || 'Unknown Track';
   return {
     id: track.videoId,
-    parent: albumId,
+    parent: albumId || track.videoId,
     isDir: false,
     title,
     name: title,
-    album: albumName,
+    album: albumName || 'Unknown Album',
     artist: artistName,
-    albumId,
-    artistId: albumId,
-    track: 1,
-    year: 2024,
+    albumId: albumId || track.albumId || track.videoId,
+    artistId: track.artistId || undefined,
+    track: index,
+    year,
     genre: 'Music',
     contentType: 'audio/mp4',
-    coverArt: track.videoId,
+    coverArt: albumId ? `album:${albumId}` : track.videoId,
     size: 5000000,
     suffix: 'm4a',
     duration: track.duration || 0,
@@ -146,6 +149,24 @@ function asSong(track, albumId, albumName) {
     isVideo: false,
     created: new Date().toISOString(),
     type: 'music',
+  };
+}
+
+function asAlbum(album) {
+  return {
+    id: album.id,
+    name: album.title,
+    title: album.title,
+    album: album.title,
+    artist: album.primaryArtists,
+    artistId: album.primaryArtistId || undefined,
+    songCount: album.songs?.length || album.songCount || 0,
+    duration: (album.songs || []).reduce((total, song) => total + (song.duration || 0), 0),
+    year: album.year || 0,
+    genre: 'Music',
+    created: new Date().toISOString(),
+    playCount: 0,
+    coverArt: `album:${album.id}`,
   };
 }
 
@@ -247,8 +268,29 @@ module.exports = async function subsonicPlugin(fastify, opts) {
             },
           });
         case 'getArtist': {
+          // Try real JioSaavn artist first; fall back to theme
           const theme = findTheme(id);
-          if (!theme) return sendError(reply, request, 70, 'Artist not found');
+          if (!theme) {
+            try {
+              const artist = await getArtistById(id);
+              const albumObjs = [...artist.topAlbums, ...artist.singles].map((album) => ({
+                ...asAlbum(album),
+                artist: artist.name,
+                artistId: artist.id,
+              }));
+              return sendResponse(reply, request, {
+                artist: {
+                  id: artist.id,
+                  name: artist.name,
+                  albumCount: albumObjs.length,
+                  coverArt: `artist:${artist.id}`,
+                  album: albumObjs,
+                },
+              });
+            } catch {
+              return sendError(reply, request, 70, 'Artist not found');
+            }
+          }
           const queries = theme.queries.length
             ? theme.queries
             : ['top hits 2024', 'trending songs', 'popular music', 'chart hits', 'viral songs'];
@@ -279,8 +321,21 @@ module.exports = async function subsonicPlugin(fastify, opts) {
           });
         }
         case 'getAlbum': {
+          // Try real JioSaavn album first; fall back to theme
           const theme = findTheme(id);
-          if (!theme) return sendError(reply, request, 70, 'Album not found');
+          if (!theme) {
+            try {
+              const album = await getAlbumById(id);
+              return sendResponse(reply, request, {
+                album: {
+                  ...asAlbum(album),
+                  song: album.songs.map((song, index) => asSong(song, album.id, album.title, index + 1, album.year)),
+                },
+              });
+            } catch {
+              return sendError(reply, request, 70, 'Album not found');
+            }
+          }
           const tracks = await getThemeTracks(theme);
           const duration = tracks.reduce((total, track) => total + (track.duration || 0), 0);
           return sendResponse(reply, request, {
@@ -314,21 +369,8 @@ module.exports = async function subsonicPlugin(fastify, opts) {
           const offset = Number.isInteger(requestedOffset) && requestedOffset >= 0
             ? requestedOffset
             : 0;
-          const albums = themes.map((theme) => ({
-            id: theme.id,
-            name: theme.name,
-            title: theme.name,
-            album: theme.name,
-            artist: theme.name,
-            artistId: theme.id,
-            songCount: 25,
-            duration: 0,
-            year: 2024,
-            genre: 'Music',
-            created: new Date().toISOString(),
-            playCount: 0,
-            coverArt: theme.id,
-          }));
+          const feed = await getHomeFeed();
+          const albums = feed.trendingAlbums.map(asAlbum);
           void type;
           return sendResponse(reply, request, {
             albumList2: {
@@ -365,12 +407,24 @@ module.exports = async function subsonicPlugin(fastify, opts) {
 
           const songCount = Math.max(0, Number.parseInt(request.query.songCount, 10) || 20);
           const songOffset = Math.max(0, Number.parseInt(request.query.songOffset, 10) || 0);
-          const limit = Math.min(50, songCount + songOffset);
-          const tracks = limit > 0 ? await search(query, limit) : [];
+          const artistCount = Math.max(0, Number.parseInt(request.query.artistCount, 10) || 20);
+          const artistOffset = Math.max(0, Number.parseInt(request.query.artistOffset, 10) || 0);
+          const albumCount = Math.max(0, Number.parseInt(request.query.albumCount, 10) || 20);
+          const albumOffset = Math.max(0, Number.parseInt(request.query.albumOffset, 10) || 0);
+          const results = await searchAll(query);
           return sendResponse(reply, request, {
             searchResult3: {
-              song: tracks.slice(songOffset, songOffset + songCount)
-                .map((track) => asSong(track, 'appana-gana', 'Appana Gana')),
+              song: results.songs.slice(songOffset, songOffset + songCount)
+                .map((track) => asSong(track)),
+              artist: results.artists.slice(artistOffset, artistOffset + artistCount)
+                .map((artist) => ({
+                  id: artist.id,
+                  name: artist.name,
+                  albumCount: 0,
+                  coverArt: `artist:${artist.id}`,
+                })),
+              album: results.albums.slice(albumOffset, albumOffset + albumCount)
+                .map(asAlbum),
             },
           });
         }
@@ -386,6 +440,26 @@ module.exports = async function subsonicPlugin(fastify, opts) {
                 ? 'image/webp'
                 : 'image/jpeg';
             return reply.type(contentType).send(fs.createReadStream(file));
+          }
+          if (id.startsWith('album:')) {
+            try {
+              const album = await getAlbumById(id.slice(6));
+              if (!album.artwork) return sendError(reply, request, 70, 'Cover art not found');
+              return reply.redirect(album.artwork);
+            } catch (error) {
+              request.log.warn({ err: error }, 'Subsonic album artwork unavailable');
+              return sendError(reply, request, 70, 'Cover art not found');
+            }
+          }
+          if (id.startsWith('artist:')) {
+            try {
+              const artist = await getArtistById(id.slice(7));
+              if (!artist.image) return sendError(reply, request, 70, 'Cover art not found');
+              return reply.redirect(artist.image);
+            } catch (error) {
+              request.log.warn({ err: error }, 'Subsonic artist artwork unavailable');
+              return sendError(reply, request, 70, 'Cover art not found');
+            }
           }
           if (isValidSongId(id)) {
             return redirectThumbnail(request, reply, id);

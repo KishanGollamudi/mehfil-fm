@@ -10,12 +10,7 @@ async function request(path, options = {}) {
     },
   });
 
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    data = {};
-  }
+  const data = await response.json();
 
   if (!response.ok) {
     throw new Error(data.error || `Request failed (${response.status})`);
@@ -57,6 +52,26 @@ export async function getThemeTracks(id) {
 export async function search(query, { signal } = {}) {
   const params = new URLSearchParams({ q: query });
   return request(`/search?${params}`, { signal });
+}
+
+export async function getHome() {
+  return request('/home');
+}
+
+export async function getAlbum(id) {
+  return request(`/album/${encodeURIComponent(id)}`);
+}
+
+export async function getArtist(id) {
+  return request(`/artist/${encodeURIComponent(id)}`);
+}
+
+export async function getCatalogPlaylist(id) {
+  return request(`/playlist/${encodeURIComponent(id)}`);
+}
+
+export async function getRadio(songId) {
+  return request(`/radio/${encodeURIComponent(songId)}`);
 }
 
 export async function getPlaylists() {

@@ -2,14 +2,21 @@
   import * as api from './lib/api.js';
   import { player } from './lib/player.svelte.js';
   import Toast from './lib/Toast.svelte';
+  import HomeView from './lib/views/HomeView.svelte';
+  import ArtistView from './lib/views/ArtistView.svelte';
+  import SearchView from './lib/views/SearchView.svelte';
+  import AlbumView from './lib/views/AlbumView.svelte';
+  import PlaylistView from './lib/views/PlaylistView.svelte';
 
   let user = $state(null);
   let themes = $state([]);
   let activeTheme = $state(null);
+  let activeView = $state('home');
+  let detailId = $state('');
   let tracks = $state([]);
   let loadingTracks = $state(false);
   let searchQuery = $state('');
-  let searchResults = $state([]);
+  let searchResults = $state({ topQuery: null, songs: [], albums: [], artists: [], playlists: [] });
   let searching = $state(false);
   let authMode = $state('login');
   let authUsername = $state('');
@@ -43,7 +50,6 @@
     try {
       const data = await api.getThemes();
       themes = data.themes || [];
-      if (themes.length && !activeTheme) selectTheme(themes[0]);
     } catch (error) {
       notify(error.message);
     }
@@ -51,6 +57,7 @@
 
   async function selectTheme(theme) {
     activeTheme = theme;
+    activeView = 'mood';
     document.documentElement.style.setProperty('--accent', theme.accent || '#9d4edd');
     const layer = document.getElementById('bg-layer');
     if (layer) {
@@ -59,7 +66,7 @@
     }
 
     searchQuery = '';
-    searchResults = [];
+    searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
     searching = false;
     if (theme.searchable) {
       tracks = [];
@@ -105,8 +112,9 @@
     user = null;
     themes = [];
     activeTheme = null;
+    activeView = 'home';
     tracks = [];
-    searchResults = [];
+    searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
     showPlaylistsPanel = false;
     savePopoverTrack = null;
     player.loadQueue([], 0);
@@ -116,8 +124,18 @@
     player.loadQueue(list, index);
   }
 
+  function navigate(view, id = '') {
+    activeView = view;
+    detailId = id;
+    if (view === 'home') {
+      activeTheme = null;
+      searchQuery = '';
+      searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
+    }
+  }
+
   function currentVisibleTracks() {
-    return activeTheme?.searchable ? searchResults : tracks;
+    return activeTheme?.searchable ? searchResults.songs : tracks;
   }
 
   function playAll() {
@@ -275,6 +293,10 @@
     api.me()
       .then((data) => {
         user = data.user;
+        player.getRecommendations = async (songId) => {
+          const result = await api.getRadio(songId);
+          return result.tracks || [];
+        };
         return loadThemes();
       })
       .catch(() => {
@@ -287,9 +309,9 @@
 
   $effect(() => {
     const query = searchQuery.trim();
-    if (!user || !activeTheme?.searchable) return;
+    if (!user || activeView !== 'mood' || !activeTheme?.searchable) return;
     if (!query) {
-      searchResults = [];
+      searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
       searching = false;
       return;
     }
@@ -299,7 +321,7 @@
     const timer = setTimeout(async () => {
       try {
         const data = await api.search(query, { signal: controller.signal });
-        searchResults = data.tracks || [];
+        searchResults = data;
       } catch (error) {
         if (error.name !== 'AbortError') notify(error.message);
       } finally {
@@ -362,6 +384,10 @@
 
     <div class="workspace">
       <aside class="sidebar" aria-label="Music themes">
+        <button class="theme-link home-link" class:active={activeView === 'home'} onclick={() => navigate('home')}>
+          <span class="theme-icon">⌂</span>
+          <span>Home</span>
+        </button>
         <p class="section-label">YOUR MOOD</p>
         {#each themes as theme (theme.id)}
           <button
@@ -383,7 +409,21 @@
 
       <main class="main-panel">
         <div class="library-deck">
-        {#if activeTheme}
+        {#if activeView === 'home'}
+          <HomeView onNavigate={navigate} onPlay={playFrom} notify={notify} />
+        {:else if activeView === 'artist'}
+          <ArtistView
+            artistId={detailId}
+            onNavigate={navigate}
+            onPlay={playFrom}
+            onSaveTrack={openSavePopover}
+            notify={notify}
+          />
+        {:else if activeView === 'album'}
+          <AlbumView albumId={detailId} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} notify={notify} />
+        {:else if activeView === 'catalog-playlist'}
+          <PlaylistView playlistId={detailId} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} notify={notify} />
+        {:else if activeTheme}
           <section class="collection-heading">
             <div class="collection-icon" style:--theme-accent={activeTheme.accent}>{activeTheme.icon}</div>
             <div class="collection-heading-copy">
@@ -398,7 +438,7 @@
           </section>
         {/if}
 
-        {#if activeTheme?.searchable}
+        {#if activeView === 'mood' && activeTheme?.searchable}
           <label class="search-field">
             <span aria-hidden="true">⌕</span>
             <input
@@ -411,7 +451,17 @@
           </label>
         {/if}
 
-        {#if loadingTracks || searching}
+        {#if activeView === 'mood' && activeTheme?.searchable && searchQuery.trim()}
+          {#if searching}
+            <div class="track-list skeleton-list" aria-label="Loading search results">
+              {#each [1, 2, 3, 4, 5] as item (item)}
+                <div class="skeleton-row"><span class="skeleton-thumb"></span><span class="skeleton-copy"><i></i><i></i></span></div>
+              {/each}
+            </div>
+          {:else}
+            <SearchView results={searchResults} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} />
+          {/if}
+        {:else if activeView === 'mood' && (loadingTracks || searching)}
           <div class="track-list skeleton-list" aria-label="Loading tracks">
             {#each [1, 2, 3, 4, 5] as item (item)}
               <div class="skeleton-row">
@@ -420,8 +470,8 @@
               </div>
             {/each}
           </div>
-        {:else}
-          {@const visibleTracks = activeTheme?.searchable ? searchResults : tracks}
+        {:else if activeView === 'mood'}
+          {@const visibleTracks = activeTheme?.searchable ? [] : tracks}
           {#if visibleTracks.length}
             <div class="track-list">
               {#each visibleTracks as track, index (track.videoId)}
@@ -449,8 +499,15 @@
                   </span>
                   <span class="track-copy">
                     <span class="track-title">{track.title}</span>
-                    <span class="track-artist">{track.artist}</span>
+                    <span class="track-artist">
+                      {#if track.artistId}
+                        <button class="track-link" onclick={(event) => { event.stopPropagation(); navigate('artist', track.artistId); }}>{track.artist}</button>
+                      {:else}{track.artist}{/if}
+                    </span>
                   </span>
+                  {#if track.albumId}
+                    <button class="track-link album-track-link" onclick={(event) => { event.stopPropagation(); navigate('album', track.albumId); }}>{track.album}</button>
+                  {/if}
                   <span class="track-duration">{formatTime(track.duration)}</span>
                   {#if activeTheme?.searchable}
                     <button
@@ -497,8 +554,20 @@
         {/if}
       </div>
       <div class="now-copy">
-        <span class="now-title">{player.currentTrack?.title || 'Choose a track to begin'}</span>
-        <span class="now-artist">{player.currentTrack?.artist || 'Your mehfil is waiting'}</span>
+        {#if player.currentTrack?.albumId}
+          <button class="now-title now-link" onclick={() => navigate('album', player.currentTrack.albumId)}>
+            {player.currentTrack.title}
+          </button>
+        {:else}
+          <span class="now-title">{player.currentTrack?.title || 'Choose a track to begin'}</span>
+        {/if}
+        {#if player.currentTrack?.artistId}
+          <button class="now-artist now-link" onclick={() => navigate('artist', player.currentTrack.artistId)}>
+            {player.currentTrack.artist || 'Your mehfil is waiting'}
+          </button>
+        {:else}
+          <span class="now-artist">{player.currentTrack?.artist || 'Your mehfil is waiting'}</span>
+        {/if}
       </div>
     </div>
 

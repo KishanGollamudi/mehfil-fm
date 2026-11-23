@@ -11,7 +11,10 @@ const fastifyStatic = require('@fastify/static');
 
 const db = require('./db');
 const themes = require('./themes');
-const { isValidSongId, resolveAudioUrl, search } = require('./jiosaavn');
+const {
+  isValidSongId, resolveAudioUrl, search,
+  getHomeFeed, searchAll, getAlbumById, getArtistById, getPlaylistById, getRecommendations,
+} = require('./jiosaavn');
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
@@ -346,12 +349,74 @@ async function createServer() {
     return reply.send({ theme: { ...theme, queries: undefined }, tracks });
   });
 
-  // ── Search ─────────────────────────────────────────────────────────────────
+  // ── Catalog ────────────────────────────────────────────────────────────────
+
+  app.get('/api/home', { preHandler: requireAuth }, async (request, reply) => {
+    try {
+      return reply.send(await getHomeFeed());
+    } catch (error) {
+      request.log.error({ err: error }, 'Home feed failed');
+      return reply.code(502).send({ error: 'Unable to load home feed' });
+    }
+  });
 
   app.get('/api/search', { preHandler: requireAuth }, async (request, reply) => {
     const query = typeof request.query.q === 'string' ? request.query.q.trim() : '';
     if (!query) return reply.code(400).send({ error: 'Search query is required' });
-    return reply.send({ tracks: await search(query, 20) });
+    try {
+      return reply.send(await searchAll(query));
+    } catch (error) {
+      request.log.error({ err: error }, 'Search failed');
+      return reply.code(502).send({ error: 'Search unavailable' });
+    }
+  });
+
+  app.get('/api/album/:id', { preHandler: requireAuth }, async (request, reply) => {
+    try {
+      return reply.send(await getAlbumById(request.params.id));
+    } catch (error) {
+      request.log.error({ err: error }, 'Album fetch failed');
+      const notFound = error.message === 'Album not found';
+      return reply.code(notFound ? 404 : 502).send({
+        error: notFound ? 'Album not found' : 'Unable to load album',
+      });
+    }
+  });
+
+  app.get('/api/artist/:id', { preHandler: requireAuth }, async (request, reply) => {
+    try {
+      return reply.send(await getArtistById(request.params.id));
+    } catch (error) {
+      request.log.error({ err: error }, 'Artist fetch failed');
+      const notFound = error.message === 'Artist not found';
+      return reply.code(notFound ? 404 : 502).send({
+        error: notFound ? 'Artist not found' : 'Unable to load artist',
+      });
+    }
+  });
+
+  app.get('/api/playlist/:id', { preHandler: requireAuth }, async (request, reply) => {
+    try {
+      return reply.send(await getPlaylistById(request.params.id));
+    } catch (error) {
+      request.log.error({ err: error }, 'Playlist fetch failed');
+      const notFound = error.message === 'Playlist not found';
+      return reply.code(notFound ? 404 : 502).send({
+        error: notFound ? 'Playlist not found' : 'Unable to load playlist',
+      });
+    }
+  });
+
+  app.get('/api/radio/:songId', { preHandler: requireAuth }, async (request, reply) => {
+    if (!isValidSongId(request.params.songId)) {
+      return reply.code(400).send({ error: 'Invalid song ID' });
+    }
+    try {
+      return reply.send({ tracks: await getRecommendations(request.params.songId) });
+    } catch (error) {
+      request.log.error({ err: error }, 'Radio fetch failed');
+      return reply.code(502).send({ error: 'Radio unavailable' });
+    }
   });
 
   // ── Playlists ──────────────────────────────────────────────────────────────

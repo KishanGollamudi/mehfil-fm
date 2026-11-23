@@ -11,6 +11,26 @@
       .catch((err) => notify(err.message))
       .finally(() => { loading = false; });
   });
+
+  async function playAlbum(id) {
+    try {
+      const album = await api.getAlbum(id);
+      if (album.songs?.length) onPlay(album.songs, 0);
+      else notify('No tracks are available for this album.');
+    } catch (error) {
+      notify(error.message);
+    }
+  }
+
+  async function playPlaylist(id) {
+    try {
+      const playlist = await api.getCatalogPlaylist(id);
+      if (playlist.songs?.length) onPlay(playlist.songs, 0);
+      else notify('No tracks are available for this playlist.');
+    } catch (error) {
+      notify(error.message);
+    }
+  }
 </script>
 
 {#if loading}
@@ -25,11 +45,13 @@
       <h2 class="shelf-title">New Releases</h2>
       <div class="shelf-row">
         {#each feed.newReleases as album (album.id)}
-          <button class="card card-square" onclick={() => onNavigate('album', album.id)}>
+          <article class="card card-square">
             <img src={album.artwork} alt={album.title} loading="lazy" class="card-img" />
             <span class="card-name">{album.title}</span>
             <span class="card-sub">{album.primaryArtists}</span>
-          </button>
+          <button class="card-nav" aria-label={`Open album ${album.title}`} onclick={() => onNavigate('album', album.id)}></button>
+          <button class="card-play" aria-label={`Play album ${album.title}`} onclick={(event) => { event.stopPropagation(); void playAlbum(album.id); }}>▶</button>
+          </article>
         {/each}
       </div>
     </section>
@@ -40,11 +62,13 @@
       <h2 class="shelf-title">Trending Albums</h2>
       <div class="shelf-row">
         {#each feed.trendingAlbums as album (album.id)}
-          <button class="card card-square" onclick={() => onNavigate('album', album.id)}>
+          <article class="card card-square">
             <img src={album.artwork} alt={album.title} loading="lazy" class="card-img" />
             <span class="card-name">{album.title}</span>
             <span class="card-sub">{album.primaryArtists}</span>
-          </button>
+          <button class="card-nav" aria-label={`Open album ${album.title}`} onclick={() => onNavigate('album', album.id)}></button>
+          <button class="card-play" aria-label={`Play album ${album.title}`} onclick={(event) => { event.stopPropagation(); void playAlbum(album.id); }}>▶</button>
+          </article>
         {/each}
       </div>
     </section>
@@ -55,11 +79,13 @@
       <h2 class="shelf-title">Top Charts</h2>
       <div class="shelf-row">
         {#each feed.topCharts as pl (pl.id)}
-          <button class="card card-square" onclick={() => onNavigate('catalog-playlist', pl.id)}>
+          <article class="card card-square">
             <img src={pl.artwork} alt={pl.title} loading="lazy" class="card-img" />
             <span class="card-name">{pl.title}</span>
             <span class="card-sub">{pl.songCount} tracks</span>
-          </button>
+          <button class="card-nav" aria-label={`Open chart ${pl.title}`} onclick={() => onNavigate('catalog-playlist', pl.id)}></button>
+          <button class="card-play" aria-label={`Play chart ${pl.title}`} onclick={(event) => { event.stopPropagation(); void playPlaylist(pl.id); }}>▶</button>
+          </article>
         {/each}
       </div>
     </section>
@@ -70,11 +96,13 @@
       <h2 class="shelf-title">Curated Playlists</h2>
       <div class="shelf-row">
         {#each feed.curatedPlaylists as pl (pl.id)}
-          <button class="card card-square" onclick={() => onNavigate('catalog-playlist', pl.id)}>
+          <article class="card card-square">
             <img src={pl.artwork} alt={pl.title} loading="lazy" class="card-img" />
             <span class="card-name">{pl.title}</span>
             <span class="card-sub">{pl.songCount} tracks</span>
-          </button>
+          <button class="card-nav" aria-label={`Open playlist ${pl.title}`} onclick={() => onNavigate('catalog-playlist', pl.id)}></button>
+          <button class="card-play" aria-label={`Play playlist ${pl.title}`} onclick={(event) => { event.stopPropagation(); void playPlaylist(pl.id); }}>▶</button>
+          </article>
         {/each}
       </div>
     </section>
@@ -121,6 +149,7 @@
     scrollbar-width: thin;
   }
   .card {
+    position: relative;
     flex: 0 0 auto;
     width: 148px;
     display: flex;
@@ -135,6 +164,25 @@
     transition: transform 130ms ease;
   }
   .card:hover { transform: translateY(-3px); }
+  .card-nav { position: absolute; z-index: 1; inset: 0; background: transparent; cursor: pointer; }
+  .card-play {
+    position: absolute;
+    z-index: 2;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    width: 38px;
+    height: 38px;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 130ms ease, transform 130ms ease;
+  }
+  .card:hover .card-play, .card:focus-within .card-play { opacity: 1; transform: translateY(0); }
   .card-img {
     width: 148px;
     height: 148px;

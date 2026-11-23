@@ -1,6 +1,7 @@
 <script>
-  let { albumId, onNavigate, onPlay, onSaveTrack, notify } = $props();
+  let { albumId, onNavigate, onPlay, onAlbum, onSaveTrack, notify } = $props();
   import * as api from '../api.js';
+  import TrackActions from './TrackActions.svelte';
 
   let album = $state(null);
   let loading = $state(true);
@@ -52,8 +53,12 @@
               {:else}{track.artist}{/if}
             </span>
           </span>
+          {#if track.albumId || track.album}
+            <button class="inline-link album-link" onclick={(event) => { event.stopPropagation(); onAlbum(track); }}>{track.album}</button>
+          {/if}
           <span class="track-duration">{Math.floor(track.duration / 60)}:{String(track.duration % 60).padStart(2, '0')}</span>
           <button class="row-action" aria-label={`Save ${track.title}`} onclick={(event) => { event.stopPropagation(); onSaveTrack(track, event); }}>＋</button>
+          <TrackActions track={track} onAlbum={onAlbum} onArtist={(item) => onNavigate('artist', item.artistId)} />
         </div>
       {/each}
     </div>
@@ -74,6 +79,7 @@
   .play-button { min-height: 42px; margin-top: 12px; padding: 0 22px; }
   .inline-link { padding: 0; background: transparent; color: inherit; cursor: pointer; }
   .inline-link:hover { text-decoration: underline; }
+  .album-link { max-width: 140px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
   .detail-skeleton { display: flex; gap: 24px; }
   .detail-skeleton div:first-child { width: 220px; aspect-ratio: 1; border-radius: 14px; background: #ffffff0a; }
   .detail-skeleton div:last-child { height: 100px; flex: 1; border-radius: 14px; background: #ffffff07; }

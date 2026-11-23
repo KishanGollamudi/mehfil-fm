@@ -7,6 +7,7 @@
   import SearchView from './lib/views/SearchView.svelte';
   import AlbumView from './lib/views/AlbumView.svelte';
   import PlaylistView from './lib/views/PlaylistView.svelte';
+  import TrackActions from './lib/views/TrackActions.svelte';
 
   let user = $state(null);
   let themes = $state([]);
@@ -136,6 +137,25 @@
       activeTheme = null;
       searchQuery = '';
       searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
+    }
+  }
+
+  async function openAlbum(track) {
+    if (track.albumId) {
+      navigate('album', track.albumId);
+      return;
+    }
+
+    const albumName = track.album?.trim();
+    if (!albumName) return;
+    try {
+      const results = await api.search(albumName);
+      const album = results.albums?.find((item) => item.title.toLowerCase() === albumName.toLowerCase())
+        || results.albums?.[0];
+      if (album) navigate('album', album.id);
+      else notify(`No album found for "${albumName}".`);
+    } catch (error) {
+      notify(error.message);
     }
   }
 
@@ -426,13 +446,14 @@
             artistId={detailId}
             onNavigate={navigate}
             onPlay={playFrom}
+            onAlbum={openAlbum}
             onSaveTrack={openSavePopover}
             notify={notify}
           />
         {:else if activeView === 'album'}
-          <AlbumView albumId={detailId} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} notify={notify} />
+          <AlbumView albumId={detailId} onNavigate={navigate} onPlay={playFrom} onAlbum={openAlbum} onSaveTrack={openSavePopover} notify={notify} />
         {:else if activeView === 'catalog-playlist'}
-          <PlaylistView playlistId={detailId} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} notify={notify} />
+          <PlaylistView playlistId={detailId} onNavigate={navigate} onPlay={playFrom} onAlbum={openAlbum} onSaveTrack={openSavePopover} notify={notify} />
         {:else if activeTheme}
           <section class="collection-heading">
             <div class="collection-icon" style:--theme-accent={activeTheme.accent}>{activeTheme.icon}</div>
@@ -469,7 +490,14 @@
               {/each}
             </div>
           {:else}
-            <SearchView results={searchResults} onNavigate={navigate} onPlay={playFrom} onSaveTrack={openSavePopover} />
+            <SearchView
+              results={searchResults}
+              onNavigate={navigate}
+              onPlay={playFrom}
+              onSaveTrack={openSavePopover}
+              onAlbum={openAlbum}
+              notify={notify}
+            />
           {/if}
         {:else if activeView === 'mood' && (loadingTracks || searching)}
           <div class="track-list skeleton-list" aria-label="Loading tracks">
@@ -515,8 +543,8 @@
                       {:else}{track.artist}{/if}
                     </span>
                   </span>
-                  {#if track.albumId}
-                    <button class="track-link album-track-link" onclick={(event) => { event.stopPropagation(); navigate('album', track.albumId); }}>{track.album}</button>
+                  {#if track.albumId || track.album}
+                    <button class="track-link album-track-link" onclick={(event) => { event.stopPropagation(); void openAlbum(track); }}>{track.album}</button>
                   {/if}
                   <span class="track-duration">{formatTime(track.duration)}</span>
                   {#if activeTheme?.searchable}
@@ -532,6 +560,11 @@
                     aria-label={`Play ${track.title}`}
                     onclick={(event) => { event.stopPropagation(); playFrom(visibleTracks, index); }}
                   >{player.currentTrack?.videoId === track.videoId && player.isPlaying ? 'Ⅱ' : '▶'}</button>
+                  <TrackActions
+                    track={track}
+                    onAlbum={openAlbum}
+                    onArtist={(item) => navigate('artist', item.artistId)}
+                  />
                 </div>
               {/each}
             </div>
@@ -565,7 +598,7 @@
       </div>
       <div class="now-copy">
         {#if player.currentTrack?.albumId}
-          <button class="now-title now-link" onclick={() => navigate('album', player.currentTrack.albumId)}>
+          <button class="now-title now-link" onclick={() => void openAlbum(player.currentTrack)}>
             {player.currentTrack.title}
           </button>
         {:else}
@@ -577,6 +610,11 @@
           </button>
         {:else}
           <span class="now-artist">{player.currentTrack?.artist || 'Your mehfil is waiting'}</span>
+        {/if}
+        {#if player.currentTrack?.album}
+          <button class="now-album now-link" onclick={() => void openAlbum(player.currentTrack)}>
+            {player.currentTrack.album}
+          </button>
         {/if}
       </div>
     </div>

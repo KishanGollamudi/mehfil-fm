@@ -1,6 +1,7 @@
 <script>
-  let { artistId, onNavigate, onPlay, onSaveTrack, notify } = $props();
+  let { artistId, onNavigate, onPlay, onAlbum, onSaveTrack, notify } = $props();
   import * as api from '../api.js';
+  import TrackActions from './TrackActions.svelte';
 
   let artist = $state(null);
   let loading = $state(true);
@@ -84,12 +85,13 @@
                 {:else}{track.artist}{/if}
               </span>
             </span>
-            {#if track.albumId}
-              <button class="link-btn" onclick={(e) => { e.stopPropagation(); onNavigate('album', track.albumId); }}>
+            {#if track.albumId || track.album}
+              <button class="link-btn" onclick={(e) => { e.stopPropagation(); onAlbum(track); }}>
                 {track.album}
               </button>
             {/if}
             <button class="row-action" aria-label={`Save ${track.title}`} onclick={(e) => { e.stopPropagation(); onSaveTrack(track, e); }}>＋</button>
+            <TrackActions track={track} onAlbum={onAlbum} onArtist={(item) => onNavigate('artist', item.artistId)} />
           </div>
         {/each}
       </div>

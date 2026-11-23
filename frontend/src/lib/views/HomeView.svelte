@@ -20,6 +20,21 @@
     {/each}
   </div>
 {:else if feed}
+  {#if feed.newReleases?.length}
+    <section class="shelf">
+      <h2 class="shelf-title">New Releases</h2>
+      <div class="shelf-row">
+        {#each feed.newReleases as album (album.id)}
+          <button class="card card-square" onclick={() => onNavigate('album', album.id)}>
+            <img src={album.artwork} alt={album.title} loading="lazy" class="card-img" />
+            <span class="card-name">{album.title}</span>
+            <span class="card-sub">{album.primaryArtists}</span>
+          </button>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
   {#if feed.trendingAlbums?.length}
     <section class="shelf">
       <h2 class="shelf-title">Trending Albums</h2>
@@ -65,7 +80,7 @@
     </section>
   {/if}
 
-  {#if !feed.trendingAlbums?.length && !feed.topCharts?.length && !feed.curatedPlaylists?.length}
+  {#if !feed.newReleases?.length && !feed.trendingAlbums?.length && !feed.topCharts?.length && !feed.curatedPlaylists?.length}
     <div class="empty-state">
       <span>♫</span>
       <h2>Nothing to show right now</h2>

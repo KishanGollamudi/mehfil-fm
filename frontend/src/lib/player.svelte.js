@@ -30,6 +30,8 @@ class AudioPlayer {
   _skipping = false;
   _consecutiveErrors = 0;
   queueExtensionPending = false;
+  queueExtensionId = 0;
+  playedTrackIds = new Set();
   getRecommendations = null;
 
   initAudioChain(audioEl) {
@@ -138,6 +140,7 @@ class AudioPlayer {
     }
 
     this.currentIndex = index;
+    this.playedTrackIds.add(this.queue[index].videoId);
     this.currentTime = 0;
     this.duration = Number.isFinite(this.queue[index].duration)
       ? this.queue[index].duration
@@ -159,7 +162,10 @@ class AudioPlayer {
   }
 
   loadQueue(tracks, index = 0) {
+    this.queueExtensionId += 1;
+    this.queueExtensionPending = false;
     this.queue = Array.isArray(tracks) ? [...tracks] : [];
+    this.playedTrackIds = new Set();
     if (!this.queue.length) {
       this.currentIndex = -1;
       this.skip();
@@ -210,27 +216,39 @@ class AudioPlayer {
     }
 
     this.queueExtensionPending = true;
-    const seen = new Set(this.queue.map((track) => track.videoId));
+    const extensionId = ++this.queueExtensionId;
+    const currentTrack = this.currentTrack;
+    const activeQueue = this.queue;
     try {
-      const recommendations = await this.getRecommendations(this.currentTrack.videoId);
+      const recommendations = await this.getRecommendations(currentTrack);
+      if (extensionId !== this.queueExtensionId
+        || this.queue !== activeQueue
+        || this.currentTrack?.videoId !== currentTrack.videoId) return;
+
+      const queuedIds = new Set(this.queue.map((track) => track.videoId));
       const additions = recommendations.filter((track) => {
-        if (!track?.videoId || seen.has(track.videoId)) return false;
-        seen.add(track.videoId);
+        if (!track?.videoId || this.playedTrackIds.has(track.videoId) || queuedIds.has(track.videoId)) return false;
+        queuedIds.add(track.videoId);
         return true;
-      });
+      }).map((track) => ({
+        ...track,
+        language: track.language || currentTrack.language,
+        genre: track.genre || currentTrack.genre,
+        mood: track.mood || currentTrack.mood,
+      }));
       if (!additions.length) {
         this.skip();
         return;
       }
 
-      const nextIndex = this.queue.length;
       this.queue = [...this.queue, ...additions];
-      await this.playTrack(nextIndex);
+      this.next();
     } catch {
+      if (extensionId !== this.queueExtensionId || this.queue !== activeQueue) return;
       this.errorMessage = 'Unable to load radio recommendations.';
       this.skip();
     } finally {
-      this.queueExtensionPending = false;
+      if (extensionId === this.queueExtensionId) this.queueExtensionPending = false;
     }
   }
 

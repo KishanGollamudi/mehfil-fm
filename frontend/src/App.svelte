@@ -77,7 +77,12 @@
     loadingTracks = true;
     try {
       const data = await api.getThemeTracks(theme.id);
-      if (activeTheme?.id === theme.id) tracks = data.tracks || [];
+      if (activeTheme?.id === theme.id) {
+        tracks = (data.tracks || []).map((track) => ({
+          ...track,
+          mood: theme.name,
+        }));
+      }
     } catch (error) {
       if (activeTheme?.id === theme.id) notify(error.message);
     } finally {
@@ -293,8 +298,13 @@
     api.me()
       .then((data) => {
         user = data.user;
-        player.getRecommendations = async (songId) => {
-          const result = await api.getRadio(songId);
+        player.getRecommendations = async (track) => {
+          const result = await api.getRadio(track.videoId, {
+            language: track.language,
+            artist: track.primaryArtist || track.artist,
+            genre: track.genre,
+            mood: track.mood || activeTheme?.name,
+          });
           return result.tracks || [];
         };
         return loadThemes();

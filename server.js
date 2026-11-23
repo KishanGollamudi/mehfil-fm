@@ -411,8 +411,13 @@ async function createServer() {
     if (!isValidSongId(request.params.songId)) {
       return reply.code(400).send({ error: 'Invalid song ID' });
     }
+    const context = {};
+    for (const key of ['language', 'artist', 'genre', 'mood']) {
+      const value = request.query[key];
+      if (typeof value === 'string') context[key] = value.trim().slice(0, 100);
+    }
     try {
-      return reply.send({ tracks: await getRecommendations(request.params.songId) });
+      return reply.send({ tracks: await getRecommendations(request.params.songId, context) });
     } catch (error) {
       request.log.error({ err: error }, 'Radio fetch failed');
       return reply.code(502).send({ error: 'Radio unavailable' });

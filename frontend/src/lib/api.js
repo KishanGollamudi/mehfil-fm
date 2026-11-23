@@ -70,8 +70,15 @@ export async function getCatalogPlaylist(id) {
   return request(`/playlist/${encodeURIComponent(id)}`);
 }
 
-export async function getRadio(songId) {
-  return request(`/radio/${encodeURIComponent(songId)}`);
+export async function getRadio(songId, context = {}) {
+  const params = new URLSearchParams();
+  for (const key of ['language', 'artist', 'genre', 'mood']) {
+    if (typeof context[key] === 'string' && context[key].trim()) {
+      params.set(key, context[key].trim());
+    }
+  }
+  const query = params.size ? `?${params}` : '';
+  return request(`/radio/${encodeURIComponent(songId)}${query}`);
 }
 
 export async function getPlaylists() {

@@ -91,14 +91,19 @@ function normalizeTrack(song) {
     more.primary_artists_id ||
     '',
   );
+  const primaryArtist = cleanText(more.artistMap?.primary_artists?.[0]?.name || '');
   return {
     id: String(song.id),
     title: cleanText(song.title || song.name || 'Unknown Track'),
     artist,
+    primaryArtist,
     artistId,
     album: cleanText(more.album || song.album || ''),
     albumId,
     duration: Number(more.duration || song.duration || 0) || 0,
+    language: cleanText(more.language || song.language || ''),
+    genre: cleanText(more.genre || song.genre || ''),
+    mood: cleanText(more.mood || song.mood || ''),
     coverArt,
     audioUrl,
     videoId: String(song.id),
@@ -205,6 +210,45 @@ function resultItems(payload, keys) {
   return [];
 }
 
+function releasePriority(item, currentYear) {
+  const more = item?.more_info || item?.moreInfo || {};
+  const title = cleanText(item?.title || item?.name || '');
+  const year = Number(more.year || more.release_date?.slice(0, 4) || item?.year || 0);
+  const official = Boolean(more.label || more.copyright || item?.label);
+  const lowQuality = /\b(cover|karaoke|tribute|recreated|remake|8d audio)\b/i.test(title);
+  return (year === currentYear ? 20 : 0) + (official ? 10 : 0) - (lowQuality ? 100 : 0);
+}
+
+function prioritizeReleases(items, currentYear) {
+  return items
+    .map((item, index) => ({ item, index, priority: releasePriority(item, currentYear) }))
+    .sort((a, b) => b.priority - a.priority || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+async function getLatestAlbums(language, year) {
+  const contentUrl = `${BASE}?__call=content.getAlbums&_format=json&_marker=0&api_version=4&ctx=web6dot0&language=${encodeURIComponent(language)}&year=${year}&sort=latest&n=12&p=1`;
+  const fallbackUrl = `${BASE}?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(`new ${language} albums ${year}`)}&n=12&p=1`;
+  let contentError;
+  try {
+    const payload = await fetchJson(contentUrl);
+    const albums = resultItems(payload, ['albums', 'results']);
+    if (albums.length) return albums;
+  } catch (error) {
+    contentError = error;
+  }
+
+  try {
+    const payload = await fetchJson(fallbackUrl);
+    return resultItems(payload, ['albums', 'results']);
+  } catch (error) {
+    if (contentError) {
+      throw new AggregateError([contentError, error], `Unable to load ${language} new releases`);
+    }
+    throw error;
+  }
+}
+
 // ── Track cache ───────────────────────────────────────────────────────────────
 
 function cacheTrack(track) {
@@ -246,11 +290,12 @@ async function searchAll(query) {
     fetchJson(`${BASE}?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
   ]);
 
-  const rawSongs = resultItems(songsPayload, ['results', 'songs']);
+  const currentYear = new Date().getFullYear();
+  const rawSongs = prioritizeReleases(resultItems(songsPayload, ['results', 'songs']), currentYear);
   const songs = rawSongs.map(normalizeTrack).filter(Boolean);
   songs.forEach(cacheTrack);
 
-  const rawAlbums = resultItems(albumsPayload, ['albums']);
+  const rawAlbums = prioritizeReleases(resultItems(albumsPayload, ['albums']), currentYear);
   const albums = rawAlbums.map(normalizeAlbum).filter(Boolean);
 
   const rawArtists = resultItems(artistsPayload, ['artists']);
@@ -277,10 +322,30 @@ async function getHomeFeed() {
   const hit = getCached(cacheKey);
   if (hit) return hit;
 
-  const [launch, charts] = await Promise.all([
+  const year = new Date().getFullYear();
+  const languages = ['hindi', 'telugu', 'english'];
+  const [launch, charts, releaseResults] = await Promise.all([
     fetchJson(`${BASE}?__call=webapi.getLaunchData&_format=json&_marker=0&api_version=4&ctx=web6dot0`),
     fetchJson(`${BASE}?__call=content.getCharts&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1`),
+    Promise.allSettled(languages.map((language) => getLatestAlbums(language, year))),
   ]);
+
+  const releaseFailures = releaseResults
+    .filter((result) => result.status === 'rejected')
+    .map((result) => result.reason);
+  const rawReleases = releaseResults
+    .filter((result) => result.status === 'fulfilled')
+    .flatMap((result) => result.value);
+  if (!rawReleases.length && releaseFailures.length === languages.length) {
+    throw new AggregateError(releaseFailures, 'Unable to load new releases');
+  }
+  const releaseMap = new Map(
+    prioritizeReleases(rawReleases, year)
+      .map(normalizeAlbum)
+      .filter(Boolean)
+      .map((album) => [album.id, album]),
+  );
+  const newReleases = [...releaseMap.values()].slice(0, 12);
 
   const trendingAlbums = resultItems(launch, ['new_albums', 'albums'])
     .concat(resultItems(launch.trending, ['albums']))
@@ -292,7 +357,7 @@ async function getHomeFeed() {
   const curatedPlaylists = resultItems(launch, ['top_playlists', 'featured_playlists', 'playlists'])
     .map(normalizePlaylist).filter(Boolean).slice(0, 12);
 
-  const feed = { trendingAlbums, topCharts, curatedPlaylists };
+  const feed = { newReleases, trendingAlbums, topCharts, curatedPlaylists };
   return setCached(cacheKey, feed);
 }
 
@@ -359,19 +424,59 @@ async function getPlaylistById(id) {
   return setCached(cacheKey, pl);
 }
 
-async function getRecommendations(songId) {
+async function getRecommendations(songId, context = {}) {
   if (typeof songId !== 'string' || !ID_REGEX.test(songId)) throw new TypeError('Invalid song ID');
-  const cacheKey = `radio|${songId}`;
+  const knownTrack = trackCache.get(songId)?.track;
+  const language = String(context.language || knownTrack?.language || '').trim();
+  const artist = String(context.artist || knownTrack?.primaryArtist || knownTrack?.artist || '').trim();
+  const genre = String(context.genre || knownTrack?.genre || '').trim();
+  const mood = String(context.mood || knownTrack?.mood || '').trim();
+  const cacheKey = `radio|${songId}|${language}|${artist}|${genre}|${mood}`;
   const hit = getCached(cacheKey);
   if (hit) return hit;
 
-  const payload = await fetchJson(
-    `${BASE}?__call=reco.getreco&_format=json&_marker=0&api_version=4&ctx=web6dot0&pid=${encodeURIComponent(songId)}&n=20`,
-  );
-  const songs = Array.isArray(payload) ? payload : (payload?.songs || []);
-  const tracks = songs.map(normalizeTrack).filter(Boolean);
-  tracks.forEach(cacheTrack);
+  const recoUrl = `${BASE}?__call=reco.getreco&_format=json&_marker=0&api_version=4&ctx=web6dot0&pid=${encodeURIComponent(songId)}&n=20`;
+  const [recoResult, stationResult] = await Promise.allSettled([
+    fetchJson(recoUrl),
+    fetchJson(`${BASE}?__call=webradio.createEntityStation&_format=json&_marker=0&api_version=4&ctx=web6dot0&entity_id=${encodeURIComponent(songId)}&entity_type=song`)
+      .then(async (station) => {
+        const stationId = station?.stationid || station?.stationId || station?.data?.stationid || station?.id;
+        if (!stationId) return [];
+        const stationUrl = `${BASE}?__call=webradio.getSong&_format=json&_marker=0&api_version=4&ctx=web6dot0&stationid=${encodeURIComponent(stationId)}&k=${encodeURIComponent(stationId)}&next=1&n=20`;
+        const payload = await fetchJson(stationUrl);
+        return resultItems(payload, ['songs', 'results', 'data']);
+      }),
+  ]);
 
+  const tracks = [];
+  const seen = new Set([songId]);
+  function append(items) {
+    for (const item of items) {
+      const track = item?.audioUrl && item?.videoId ? item : normalizeTrack(item);
+      if (!track || seen.has(track.videoId)) continue;
+      seen.add(track.videoId);
+      tracks.push(track);
+      cacheTrack(track);
+    }
+  }
+
+  if (recoResult.status === 'fulfilled') {
+    append(resultItems(recoResult.value, ['songs', 'results', 'data']));
+  }
+  if (stationResult.status === 'fulfilled') append(stationResult.value);
+
+  const query = [language, artist, genre, mood].filter(Boolean).join(' ');
+  const failures = [recoResult, stationResult]
+    .filter((result) => result.status === 'rejected')
+    .map((result) => result.reason);
+  if (tracks.length < 20 && query) {
+    const fallbackResult = await Promise.allSettled([search(query, 20)]);
+    if (fallbackResult[0].status === 'fulfilled') append(fallbackResult[0].value);
+    else failures.push(fallbackResult[0].reason);
+  }
+  if (!tracks.length && failures.length) {
+    throw new AggregateError(failures, 'JioSaavn radio recommendations unavailable');
+  }
   return setCached(cacheKey, tracks);
 }
 

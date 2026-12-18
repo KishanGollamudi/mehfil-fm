@@ -81,6 +81,18 @@ export async function getRadio(songId, context = {}) {
   return request(`/radio/${encodeURIComponent(songId)}${query}`);
 }
 
+export async function getLyrics(track) {
+  const params = new URLSearchParams({
+    track: track.title,
+    artist: track.primaryArtist || track.artist,
+  });
+  if (track.album) params.set('album', track.album);
+  if (Number.isFinite(track.duration) && track.duration > 0) {
+    params.set('duration', String(Math.round(track.duration)));
+  }
+  return request(`/lyrics?${params}`);
+}
+
 export async function getPlaylists() {
   return request('/playlists');
 }

@@ -8,6 +8,15 @@
   import AlbumView from './lib/views/AlbumView.svelte';
   import PlaylistView from './lib/views/PlaylistView.svelte';
   import TrackActions from './lib/views/TrackActions.svelte';
+  import LeftNav from './lib/components/LeftNav.svelte';
+  import TopBar from './lib/components/TopBar.svelte';
+  import RightPanel from './lib/components/RightPanel.svelte';
+  import BottomPlayerBar from './lib/components/BottomPlayerBar.svelte';
+  import {
+    navigate as storeNavigate,
+    selectTheme as storeSelectTheme,
+    state as sharedState,
+  } from './lib/stores.js';
 
   let user = $state(null);
   let themes = $state([]);
@@ -33,7 +42,7 @@
   let toastMessage = $state('');
   let toastVisible = $state(false);
   let audioEl = $state(null);
-  let showEQ = $state(false);
+  let mobileNavOpen = $state(false);
 
   let initialized = false;
   let toastTimer;
@@ -57,6 +66,8 @@
   }
 
   async function selectTheme(theme) {
+    mobileNavOpen = false;
+    storeSelectTheme(theme);
     activeTheme = theme;
     activeView = 'mood';
     document.documentElement.style.setProperty('--accent', theme.accent || '#9d4edd');
@@ -119,6 +130,9 @@
     themes = [];
     activeTheme = null;
     activeView = 'home';
+    storeNavigate('home');
+    sharedState.showLyrics = false;
+    sharedState.showQueue = false;
     tracks = [];
     searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
     showPlaylistsPanel = false;
@@ -131,13 +145,24 @@
   }
 
   function navigate(view, id = '') {
+    mobileNavOpen = false;
+    storeNavigate(view, id);
     activeView = view;
     detailId = id;
+    if (view === 'search' || view === 'new-releases') activeTheme = null;
     if (view === 'home') {
       activeTheme = null;
       searchQuery = '';
       searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
     }
+  }
+
+  function navigateStudio(view, id = '') {
+    if (view === 'playlists') {
+      void togglePlaylistsPanel();
+      return;
+    }
+    navigate(view, id);
   }
 
   async function openAlbum(track) {
@@ -339,7 +364,8 @@
 
   $effect(() => {
     const query = searchQuery.trim();
-    if (!user || activeView !== 'mood' || !activeTheme?.searchable) return;
+    const searchActive = activeView === 'search' || (activeView === 'mood' && activeTheme?.searchable);
+    if (!user || !searchActive) return;
     if (!query) {
       searchResults = { topQuery: null, songs: [], albums: [], artists: [], playlists: [] };
       searching = false;
@@ -399,47 +425,36 @@
   </main>
 {:else}
   <div id="bg-layer" aria-hidden="true"></div>
-  <div class="app-shell">
-    <header class="topbar">
-      <a class="brand" href="/" aria-label="Mehfil home">
-        <span class="brand-icon">♪</span>
-        <span>mehfil<span class="brand-dot">.</span></span>
-      </a>
-      <div class="header-actions">
-        <button class="subtle-button" onclick={togglePlaylistsPanel}>♫ <span>My Playlists</span></button>
-        <span class="user-name">{user.username}</span>
-        <button class="icon-button logout-button" aria-label="Log out" title="Log out" onclick={handleLogout}>↗</button>
-      </div>
-    </header>
+  <div class="app-shell studio-shell">
+    <TopBar
+      {user}
+      bind:searchQuery
+      {activeView}
+      bind:showLyrics={sharedState.showLyrics}
+      bind:showQueue={sharedState.showQueue}
+      navOpen={mobileNavOpen}
+      onToggleNav={() => mobileNavOpen = !mobileNavOpen}
+      navigate={navigate}
+      onLogout={handleLogout}
+    />
 
-    <div class="workspace">
-      <aside class="sidebar" aria-label="Music themes">
-        <button class="theme-link home-link" class:active={activeView === 'home'} onclick={() => navigate('home')}>
-          <span class="theme-icon">⌂</span>
-          <span>Home</span>
-        </button>
-        <p class="section-label">YOUR MOOD</p>
-        {#each themes as theme (theme.id)}
-          <button
-            class="theme-link"
-            class:active={activeTheme?.id === theme.id}
-            style:--theme-accent={theme.accent}
-            onclick={() => selectTheme(theme)}
-          >
-            <span class="theme-icon">{theme.icon}</span>
-            <span>{theme.name}</span>
-            {#if theme.searchable}<span class="search-mark">⌕</span>{/if}
-          </button>
-        {/each}
-        <div class="sidebar-note">
-          <span>✦</span>
-          <p>Every moment has a melody.</p>
-        </div>
-      </aside>
+    <div class="studio-workspace" class:nav-collapsed={sharedState.leftNavCollapsed}>
+      <LeftNav
+        {activeView}
+        {activeTheme}
+        {themes}
+        currentTrack={player.currentTrack}
+        open={mobileNavOpen}
+        bind:collapsed={sharedState.leftNavCollapsed}
+        onNavigate={navigateStudio}
+        onSelectTheme={selectTheme}
+        onPlay={playFrom}
+        onLogout={handleLogout}
+      />
 
       <main class="main-panel">
         <div class="library-deck">
-        {#if activeView === 'home'}
+        {#if activeView === 'home' || activeView === 'new-releases'}
           <HomeView onNavigate={navigate} onPlay={playFrom} notify={notify} />
         {:else if activeView === 'artist'}
           <ArtistView
@@ -469,7 +484,7 @@
           </section>
         {/if}
 
-        {#if activeView === 'mood' && activeTheme?.searchable}
+        {#if activeView === 'search' || (activeView === 'mood' && activeTheme?.searchable)}
           <label class="search-field">
             <span aria-hidden="true">⌕</span>
             <input
@@ -482,7 +497,7 @@
           </label>
         {/if}
 
-        {#if activeView === 'mood' && activeTheme?.searchable && searchQuery.trim()}
+        {#if (activeView === 'search' || (activeView === 'mood' && activeTheme?.searchable)) && searchQuery.trim()}
           {#if searching}
             <div class="track-list skeleton-list" aria-label="Loading search results">
               {#each [1, 2, 3, 4, 5] as item (item)}
@@ -581,90 +596,36 @@
               <p>Try another search or choose a different mood.</p>
             </div>
           {/if}
+          {:else if activeView === 'search'}
+            <div class="empty-state">
+              <span>⌕</span>
+              <h2>Find your next favorite</h2>
+              <p>Search for songs, artists, albums, and playlists.</p>
+            </div>
         {/if}
         </div>
       </main>
+      <RightPanel
+        open={sharedState.showLyrics || sharedState.showQueue}
+        bind:showLyrics={sharedState.showLyrics}
+        bind:showQueue={sharedState.showQueue}
+        onSaveTrack={openSavePopover}
+      />
     </div>
   </div>
 
-  <section class="player-bar" aria-label="Audio player">
-    <div class="now-playing">
-      <div class="mini-art">
-        {#if player.currentTrack?.thumbnail}
-          <img src={player.currentTrack.thumbnail} alt="" />
-        {:else}
-          <span>♪</span>
-        {/if}
-      </div>
-      <div class="now-copy">
-        {#if player.currentTrack?.albumId}
-          <button class="now-title now-link" onclick={() => void openAlbum(player.currentTrack)}>
-            {player.currentTrack.title}
-          </button>
-        {:else}
-          <span class="now-title">{player.currentTrack?.title || 'Choose a track to begin'}</span>
-        {/if}
-        {#if player.currentTrack?.artistId}
-          <button class="now-artist now-link" onclick={() => navigate('artist', player.currentTrack.artistId)}>
-            {player.currentTrack.artist || 'Your mehfil is waiting'}
-          </button>
-        {:else}
-          <span class="now-artist">{player.currentTrack?.artist || 'Your mehfil is waiting'}</span>
-        {/if}
-        {#if player.currentTrack?.album}
-          <button class="now-album now-link" onclick={() => void openAlbum(player.currentTrack)}>
-            {player.currentTrack.album}
-          </button>
-        {/if}
-      </div>
-    </div>
+  <BottomPlayerBar
+    bind:showLyrics={sharedState.showLyrics}
+    bind:showQueue={sharedState.showQueue}
+    bind:showEQ={sharedState.showEQ}
+    onNavigate={navigate}
+  />
 
-    <div class="transport">
-      <div class="transport-buttons">
-        <button class="player-control" aria-label="Previous track" onclick={() => player.prev()}>|◀</button>
-        <button class="play-button" aria-label={player.isPlaying ? 'Pause' : 'Play'} onclick={() => player.togglePlay()}>
-          {player.isPlaying ? 'Ⅱ' : '▶'}
-        </button>
-        <button class="player-control" aria-label="Next track" onclick={() => player.next()}>▶|</button>
-      </div>
-      <div class="timeline">
-        <span>{formatTime(player.currentTime)}</span>
-        <input
-          type="range"
-          min="0"
-          max={player.effectiveDuration || 1}
-          step="0.1"
-          value={player.currentTime}
-          disabled={!player.effectiveDuration}
-          aria-label="Seek"
-          oninput={(event) => player.seek(Number(event.currentTarget.value))}
-        />
-        <span>{formatTime(player.effectiveDuration)}</span>
-      </div>
-    </div>
-
-    <div class="player-options">
-      {#if player.errorMessage}<span class="player-error" title={player.errorMessage}>!</span>{/if}
-      <button class="icon-button eq-button" class:active={showEQ} aria-label="Equalizer" title="Equalizer" onclick={() => showEQ = !showEQ}>≋</button>
-      <span class="volume-icon" aria-hidden="true">{player.volume === 0 ? '◖' : '◖))'}</span>
-      <input
-        class="volume-range"
-        type="range"
-        min="0"
-        max="1"
-        step="0.01"
-        value={player.volume}
-        aria-label="Volume"
-        oninput={(event) => player.setVolume(Number(event.currentTarget.value))}
-      />
-    </div>
-  </section>
-
-  {#if showEQ}
+  {#if sharedState.showEQ}
     <section class="eq-panel" aria-label="Equalizer controls">
       <div class="eq-heading">
         <strong>Equalizer</strong>
-        <button class="icon-button" aria-label="Close equalizer" onclick={() => showEQ = false}>×</button>
+        <button class="icon-button" aria-label="Close equalizer" onclick={() => sharedState.showEQ = false}>×</button>
       </div>
       <label>Bass <span>{player.eqLow} dB</span>
         <input type="range" min="-12" max="12" step="1" value={player.eqLow} oninput={(event) => player.setEQ('low', event.currentTarget.value)} />

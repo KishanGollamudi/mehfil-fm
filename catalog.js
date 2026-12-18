@@ -415,6 +415,20 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
   if (!expectedTitle) return null;
   const expectedWords = expectedTitle.split(' ').filter(Boolean);
   const expectedTokens = new Set(expectedWords);
+  const expectedArtistTokens = expectedArtist
+    .split(' ')
+    .filter((token) => token.length >= 3);
+  const knownArtist = expectedArtist && expectedArtist !== 'unknown artist';
+  const contextWords = (item) => {
+    const album = typeof item.album === 'string' ? item.album : item.album?.title;
+    const parenthetical = [...itemTitle(item).matchAll(/[\[(]([^\])]+)[\])]/g)]
+      .map((match) => match[1]);
+    return normalizeText([album, item.subtitle, ...parenthetical].filter(Boolean).join(' '))
+      .split(' ')
+      .filter((token) => token.length >= 3
+        && !['from', 'the', 'original', 'motion', 'picture', 'soundtrack', 'official', 'audio'].includes(token));
+  };
+  const expectedContext = new Set(contextWords(candidate));
   const ranked = tracks.map((track) => {
     const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
     const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
@@ -425,12 +439,14 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
       || trackTitle.startsWith(`${expectedTitle} `)
       || trackTitle.endsWith(` ${expectedTitle}`)
       || trackTitle.includes(` ${expectedTitle} `);
-    const trackArtist = normalizeText(itemArtist(track, 'song'));
-    const artistMatch = expectedArtist && (
-      trackArtist === expectedArtist ||
-      trackArtist.includes(expectedArtist) ||
-      expectedArtist.includes(trackArtist)
-    );
+    const trackArtistTokens = new Set(normalizeText(itemArtist(track, 'song')).split(' '));
+    const artistMatch = expectedArtistTokens.some((token) => trackArtistTokens.has(token));
+    const contextMatch = [...expectedContext].some((token) => contextWords(track).includes(token));
+    const titleMatch = exactTitle
+      || (phraseMatch && expectedWords.length > 1)
+      || ((titleSimilarity >= 0.5 && artistMatch)
+        || (titleSimilarity >= 0.75 && expectedTokens.size > 2));
+    const verified = !knownArtist || artistMatch || contextMatch;
     const durationDifference = candidate.duration && track.duration
       ? Math.abs(Number(candidate.duration) - Number(track.duration))
       : 0;
@@ -438,14 +454,9 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
       + (artistMatch ? 40 : expectedArtist ? -20 : 0)
       + (durationDifference <= 20 ? 5 : durationDifference > 60 ? -5 : 0)
       + Math.log10(Number(track.playCount) + 1);
-    return { track, score, exactTitle, phraseMatch, titleSimilarity, artistMatch };
+    return { track, score, titleMatch, verified };
   }).sort((a, b) => b.score - a.score);
-  const best = ranked[0];
-  if (!best) return null;
-  if (best.exactTitle || (best.phraseMatch && expectedWords.length > 1)) return best.track;
-  if ((best.titleSimilarity >= 0.5 && best.artistMatch)
-      || (best.titleSimilarity >= 0.75 && expectedTokens.size > 2)) return best.track;
-  return null;
+  return ranked.find((entry) => entry.titleMatch && entry.verified)?.track || null;
 }
 
 async function resolveAudioUrl(id, {
@@ -563,40 +574,6 @@ async function resolveAudioUrl(id, {
     const titleOnlyUrl = await tryJioSaavn(cleanTitle, 'clean title only');
     if (titleOnlyUrl) return titleOnlyUrl;
 
-    const ytmusic = providerByName.get('ytmusic');
-    if (parsed?.source === 'ytmusic') {
-      try {
-        const audioUrl = await ytmusic.resolveTrack(parsed.providerId);
-        if (audioUrl) return upgradeHttpToHttps(audioUrl);
-      } catch (error) {
-        recordFailure('ytmusic', 'direct resolution', error);
-      }
-    }
-
-    for (const [query, stage] of [
-      [`${cleanTitle} ${cleanArtist}`.trim(), 'clean title + artist search'],
-      [cleanTitle, 'clean title search'],
-    ]) {
-      if (!query) continue;
-      try {
-        const matches = await ytmusic.searchTracks(query);
-        const match = bestMatchingTrack(matches, candidate, cleanTitle, cleanArtist);
-        if (match) {
-          const audioUrl = await ytmusic.resolveTrack(match.id);
-          if (audioUrl) return upgradeHttpToHttps(audioUrl);
-        }
-        recordFailure('ytmusic', stage, 'No matching playable track found');
-      } catch (error) {
-        recordFailure('ytmusic', stage, error);
-      }
-    }
-  } else if (parsed?.source === 'ytmusic') {
-    try {
-      const audioUrl = await providerByName.get('ytmusic').resolveTrack(parsed.providerId);
-      if (audioUrl) return upgradeHttpToHttps(audioUrl);
-    } catch (error) {
-      recordFailure('ytmusic', 'direct resolution', error);
-    }
   }
 
   if (!candidate && parsed?.source !== 'ytmusic'

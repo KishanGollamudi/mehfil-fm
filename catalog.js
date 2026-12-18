@@ -6,7 +6,7 @@ const providers = [
   require('./providers/ytmusic'),
   require('./providers/deezer'),
 ];
-const { dedupeKey, primaryArtist, entityRank } = require('./providers/normalize');
+const { primaryArtist } = require('./providers/normalize');
 
 const PROVIDER_TIMEOUT_MS = 3000;
 const HOME_CACHE_TTL_MS = 15 * 60_000;
@@ -14,6 +14,7 @@ const TRACK_CACHE_TTL_MS = 60 * 60_000;
 const homeCache = { expiresAt: 0, value: null };
 const trackCache = new Map();
 const providerByName = new Map(providers.map((provider) => [provider.name, provider]));
+const PENALTY_PATTERN = /\b(breakcore|sped\s*up|slowed|reverb|nightcore|8d|lofi|lo-fi|mashup|karaoke|tribute|ringtone|instrumental|cover|remix|bootleg|flip|edit|demo|parody|dj\s+mix|status|whatsapp)\b/gi;
 
 function enabledProviders() {
   const configured = process.env.CATALOG_PROVIDERS;
@@ -49,43 +50,139 @@ function rememberTracks(tracks) {
   }
 }
 
-function rankTrack(track) {
-  const currentYear = new Date().getFullYear();
-  const trustedSource = track.source === 'jiosaavn' || track.source === 'deezer' ? 20 : 0;
-  const cleanTitle = /\b(cover|karaoke|tribute|recreated|remake|8d audio)\b/i.test(track.title) ? -100 : 0;
-  return (track.year === currentYear ? 100 : track.year ? Math.max(0, track.year - 1900) / 10 : 0)
-    + trustedSource + Math.log10(Math.max(0, track.playCount) + 1) + cleanTitle;
+function normalizeText(value) {
+  return String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
 }
 
-function mergeTracks(results) {
-  const byKey = new Map();
-  for (const result of results) {
-    for (const track of result.tracks || []) {
-      const key = dedupeKey(track);
-      if (!key || key === '|') continue;
-      const previous = byKey.get(key);
-      if (!previous || rankTrack(track) > rankTrack(previous)) byKey.set(key, track);
-    }
+function itemTitle(item) {
+  return String(item.title || item.name || item.trackName || '');
+}
+
+function itemArtist(item, kind) {
+  if (kind === 'artist') return itemTitle(item);
+  return primaryArtist(item.primaryArtist || item.artist || item.primaryArtists || item.artistName || '')
+    .replace(/\s+-\s+topic$/i, '');
+}
+
+function itemIdentity(item, kind) {
+  const title = normalizeText(itemTitle(item));
+  if (kind === 'song') return `${title}|${normalizeText(itemArtist(item, kind))}`;
+  if (kind === 'artist' || kind === 'playlist') return title;
+  return `${title}|${normalizeText(itemArtist(item, kind))}`;
+}
+
+function itemYear(item) {
+  return Number(item.year || item.release_date?.slice?.(0, 4) || 0) || 0;
+}
+
+function itemPopularity(item) {
+  return Number(
+    item.playCount || item.nb_fan || item.followers || item.followerCount || item.follower_count || 0,
+  ) || 0;
+}
+
+function itemArtwork(item) {
+  return item.artworkUrl || item.artwork || item.coverArt || item.thumbnail || item.image || item.favicon || '';
+}
+
+function penaltyTerms(value) {
+  return [...String(value || '').matchAll(new RegExp(PENALTY_PATTERN.source, 'gi'))]
+    .map(([term]) => normalizeText(term).replace(/\s+/g, ''));
+}
+
+function isPenalized(item, query) {
+  const itemTerms = penaltyTerms([
+    itemTitle(item),
+    typeof item.album === 'string' ? item.album : item.album?.title,
+    item.subtitle,
+  ].filter(Boolean).join(' '));
+  if (!itemTerms.length) return false;
+  const requestedTerms = new Set(penaltyTerms(query));
+  return itemTerms.some((term) => !requestedTerms.has(term));
+}
+
+function titleHasTags(title) {
+  return /(?:\([^)]*\)|\[[^\]]*\])/.test(title);
+}
+
+function properCased(title) {
+  return /\p{Lu}/u.test(title);
+}
+
+function rankScore(item, kind, query, hasProperCasedVariant) {
+  const title = itemTitle(item);
+  const normalizedTitle = normalizeText(title);
+  const normalizedQuery = normalizeText(query);
+  const normalizedArtist = normalizeText(itemArtist(item, kind));
+  const popularity = itemPopularity(item);
+  const source = item.source || (/^(jiosaavn|deezer|ytmusic)__/.exec(item.id || '') || [])[1] || '';
+  let score = 0;
+
+  if (normalizedQuery && normalizedTitle === normalizedQuery) score += 80;
+  if (!titleHasTags(title)) score += 40;
+  if (normalizedQuery && normalizedArtist === normalizedQuery) score += 60;
+  score += Math.log10(popularity + 1) * 25;
+
+  if ((source === 'jiosaavn' || source === 'deezer')) score += 2;
+  if (normalizedQuery && normalizeText(item.album?.title || item.album) === normalizedQuery) score += 2;
+  if (itemArtwork(item)) score += 1;
+  if (Number(item.duration) > 0) score += 1;
+
+  if (hasProperCasedVariant && title && title === title.toLocaleLowerCase() && /[\p{Ll}]/u.test(title)) {
+    score -= 50;
   }
-  const tracks = [...byKey.values()].sort((a, b) => rankTrack(b) - rankTrack(a));
+  if (['song', 'album', 'playlist'].includes(kind) && isPenalized(item, query)) score -= 120;
+  return score;
+}
+
+function compareRanked(a, b) {
+  const scoreDifference = b.score - a.score;
+  if (Math.abs(scoreDifference) > 5) return scoreDifference;
+  const yearDifference = itemYear(b.item) - itemYear(a.item);
+  if (yearDifference) return yearDifference;
+  if (scoreDifference) return scoreDifference;
+  return itemPopularity(b.item) - itemPopularity(a.item);
+}
+
+function rankEntries(entries, query = '') {
+  const properGroups = new Set(entries
+    .filter(({ item }) => properCased(itemTitle(item)))
+    .map(({ item, kind }) => `${kind}|${itemIdentity(item, kind)}`));
+  return entries
+    .map(({ item, kind }) => ({
+      item,
+      kind,
+      score: rankScore(item, kind, query, properGroups.has(`${kind}|${itemIdentity(item, kind)}`)),
+    }))
+    .sort(compareRanked);
+}
+
+function rankItems(items, kind, query = '', deduplicate = false) {
+  const ranked = rankEntries(items.map((item) => ({ item, kind })), query);
+  if (!deduplicate) return ranked.map(({ item }) => item);
+  const bestByKey = new Map();
+  for (const entry of ranked) {
+    const key = itemIdentity(entry.item, kind);
+    if (!key) continue;
+    const previous = bestByKey.get(key);
+    if (!previous || compareRanked(entry, previous) < 0) bestByKey.set(key, entry);
+  }
+  return [...bestByKey.values()].sort(compareRanked).map(({ item }) => item);
+}
+
+function mergeTracks(results, query) {
+  const tracks = rankItems(results.flatMap((result) => result.tracks || []), 'song', query, true);
   rememberTracks(tracks);
   return tracks;
 }
 
-function mergeEntities(results, key) {
-  const seen = new Set();
-  const merged = [];
-  for (const result of results) {
-    for (const entity of result[key] || []) {
-      const name = entity.title || '';
-      const artist = primaryArtist(entity.artist);
-      const identity = `${name.toLocaleLowerCase()}|${artist.toLocaleLowerCase()}`;
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      merged.push(entity);
-    }
-  }
-  return merged.sort((a, b) => entityRank(b) - entityRank(a));
+function mergeEntities(results, key, kind, query = '') {
+  return rankItems(results.flatMap((result) => result[key] || []), kind, query, true);
 }
 
 function legacyTrack(track, legacy) {
@@ -171,22 +268,32 @@ async function searchAll(query) {
     for (const track of result.tracks || []) metadata.set(track.id, track);
   }
   rememberTracks([...metadata.values()]);
-  const tracks = mergeTracks(results).slice(0, 50)
+  const rankedTracks = mergeTracks(results, query.trim());
+  const rankedAlbums = mergeEntities(results, 'albums', 'album', query.trim());
+  const rankedArtists = mergeEntities(results, 'artists', 'artist', query.trim());
+  const rankedPlaylists = rankItems(results.flatMap((result) => result.playlists || []), 'playlist', query.trim());
+  const tracks = rankedTracks.slice(0, 50)
     .map((track) => legacyTrack(track, legacyTrackById.get(track.id)));
-  const albums = mergeEntities(results, 'albums').slice(0, 20)
+  const albums = rankedAlbums.slice(0, 20)
     .map((album) => legacyAlbum(album, legacyAlbumById.get(album.id)));
-  const artists = mergeEntities(results, 'artists').slice(0, 20)
+  const artists = rankedArtists.slice(0, 20)
     .map((artist) => legacyArtist(artist, legacyArtistById.get(artist.id)));
-  const playlists = results.flatMap((result) => result.playlists || []).slice(0, 20);
-  const topQuery = tracks[0]
-    ? { ...tracks[0], type: 'song' }
-    : albums[0]
-      ? { ...albums[0], type: 'album' }
-      : artists[0]
-        ? { ...artists[0], type: 'artist' }
-        : playlists[0]
-          ? { ...playlists[0], type: 'playlist' }
-          : null;
+  const playlists = rankedPlaylists.slice(0, 20);
+  const topResult = rankEntries([
+    ...rankedTracks.map((item) => ({ item, kind: 'song' })),
+    ...rankedAlbums.map((item) => ({ item, kind: 'album' })),
+    ...rankedArtists.map((item) => ({ item, kind: 'artist' })),
+  ], query.trim()).find(({ item }) => !isPenalized(item, query.trim()));
+  const topQuery = topResult
+    ? {
+      ...(topResult.kind === 'song'
+        ? legacyTrack(topResult.item, legacyTrackById.get(topResult.item.id))
+        : topResult.kind === 'album'
+          ? legacyAlbum(topResult.item, legacyAlbumById.get(topResult.item.id))
+          : legacyArtist(topResult.item, legacyArtistById.get(topResult.item.id))),
+      type: topResult.kind,
+    }
+    : null;
   return { topQuery, songs: tracks, albums, artists, playlists };
 }
 
@@ -206,12 +313,14 @@ async function getHomeFeed() {
     rememberTracks(result.tracks || []);
   }
   const feed = {
-    newReleases: mergeEntities(results, 'newReleases').slice(0, 12)
+    newReleases: mergeEntities(results, 'newReleases', 'album').slice(0, 12)
       .map((album) => legacyAlbum(album, legacyAlbumById.get(album.id))),
-    trendingAlbums: mergeEntities(results, 'trendingAlbums').slice(0, 12)
+    trendingAlbums: mergeEntities(results, 'trendingAlbums', 'album').slice(0, 12)
       .map((album) => legacyAlbum(album, legacyAlbumById.get(album.id))),
-    topCharts: results.flatMap((result) => result.topCharts || []).slice(0, 10),
-    curatedPlaylists: results.flatMap((result) => result.curatedPlaylists || []).slice(0, 12),
+    topCharts: rankItems(results.flatMap((result) => result.topCharts || []), 'playlist').slice(0, 10),
+    curatedPlaylists: rankItems(
+      results.flatMap((result) => result.curatedPlaylists || []), 'playlist',
+    ).slice(0, 12),
   };
   homeCache.value = feed;
   homeCache.expiresAt = Date.now() + HOME_CACHE_TTL_MS;
@@ -240,8 +349,13 @@ async function getAlbumById(id) {
 async function getArtistById(id) {
   const parsed = parseProviderId(id);
   const provider = parsed && providerByName.get(parsed.source);
-  if (provider?.getArtist) return provider.getArtist(parsed.providerId);
-  return jiosaavn.getArtistById(id);
+  const artist = provider?.getArtist
+    ? await provider.getArtist(parsed.providerId)
+    : await jiosaavn.getArtistById(id);
+  artist.topSongs = rankItems(artist.topSongs || [], 'song', '', true);
+  artist.topAlbums = rankItems(artist.topAlbums || [], 'album', '', true);
+  artist.singles = rankItems(artist.singles || [], 'album', '', true);
+  return artist;
 }
 
 async function getPlaylistById(id) {
@@ -259,12 +373,12 @@ async function getPlaylistById(id) {
 }
 
 function bestMatchingTrack(tracks, candidate) {
-  const key = dedupeKey(candidate);
-  const titleKey = dedupeKey({ ...candidate, artist: '' }).split('|')[0];
-  const artistKey = primaryArtist(candidate.artist).toLocaleLowerCase();
-  return tracks.find((track) => dedupeKey(track) === key)
-    || tracks.find((track) => dedupeKey(track).startsWith(`${titleKey}|`)
-      && primaryArtist(track.artist).toLocaleLowerCase().includes(artistKey));
+  const key = itemIdentity(candidate, 'song');
+  const titleKey = normalizeText(itemTitle(candidate));
+  const artistKey = normalizeText(itemArtist(candidate, 'song'));
+  return tracks.find((track) => itemIdentity(track, 'song') === key)
+    || tracks.find((track) => itemIdentity(track, 'song').startsWith(`${titleKey}|`)
+      && normalizeText(itemArtist(track, 'song')).includes(artistKey));
 }
 
 async function resolveAudioUrl(id) {

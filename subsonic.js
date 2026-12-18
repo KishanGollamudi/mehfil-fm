@@ -4,10 +4,10 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const db = require('./db');
+const { search, resolveSong } = require('./jiosaavn');
 const {
-  isValidSongId, resolveAudioUrl, resolveSong, search, searchAll, getHomeFeed,
-  getAlbumById, getArtistById,
-} = require('./jiosaavn');
+  isValidSongId, resolveAudioUrl, searchAll, getHomeFeed, getAlbumById, getArtistById,
+} = require('./catalog');
 const themes = require('./themes');
 
 const VERSION = '1.16.1';

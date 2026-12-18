@@ -92,7 +92,7 @@ function normalizeTrack(song) {
     '',
   );
   const primaryArtist = cleanText(more.artistMap?.primary_artists?.[0]?.name || '');
-  return {
+  const track = {
     id: String(song.id),
     title: cleanText(song.title || song.name || 'Unknown Track'),
     artist,
@@ -109,6 +109,15 @@ function normalizeTrack(song) {
     videoId: String(song.id),
     thumbnail: coverArt,
   };
+  Object.defineProperties(track, {
+    year: {
+      value: Number(more.year || more.release_date?.slice(0, 4) || song.year || 0) || 0,
+    },
+    playCount: {
+      value: Number(more.play_count || song.play_count || 0) || 0,
+    },
+  });
+  return track;
 }
 
 function normalizeAlbum(album) {
@@ -163,13 +172,13 @@ function normalizePlaylist(pl) {
 
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
-async function fetchJson(url) {
+async function fetchJson(url, signal) {
   let lastError;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const response = await fetch(url, {
         headers: HEADERS,
-        signal: AbortSignal.timeout(20_000),
+        signal: signal || AbortSignal.timeout(20_000),
       });
       if (!response.ok) throw new Error(`JioSaavn request failed (${response.status})`);
       return await response.json();
@@ -226,12 +235,12 @@ function prioritizeReleases(items, currentYear) {
     .map(({ item }) => item);
 }
 
-async function getLatestAlbums(language, year) {
+async function getLatestAlbums(language, year, signal) {
   const contentUrl = `${BASE}?__call=content.getAlbums&_format=json&_marker=0&api_version=4&ctx=web6dot0&language=${encodeURIComponent(language)}&year=${year}&sort=latest&n=12&p=1`;
   const fallbackUrl = `${BASE}?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(`new ${language} albums ${year}`)}&n=12&p=1`;
   let contentError;
   try {
-    const payload = await fetchJson(contentUrl);
+    const payload = await fetchJson(contentUrl, signal);
     const albums = resultItems(payload, ['albums', 'results']);
     if (albums.length) return albums;
   } catch (error) {
@@ -239,7 +248,7 @@ async function getLatestAlbums(language, year) {
   }
 
   try {
-    const payload = await fetchJson(fallbackUrl);
+    const payload = await fetchJson(fallbackUrl, signal);
     return resultItems(payload, ['albums', 'results']);
   } catch (error) {
     if (contentError) {
@@ -276,7 +285,7 @@ async function search(query, limit = 10) {
   return results;
 }
 
-async function searchAll(query) {
+async function searchAll(query, { signal } = {}) {
   if (typeof query !== 'string' || !query.trim()) throw new TypeError('Search query must not be empty');
   const q = query.trim();
   const cacheKey = `searchAll|${q}`;
@@ -284,10 +293,10 @@ async function searchAll(query) {
   if (hit) return hit;
 
   const [songsPayload, albumsPayload, artistsPayload, playlistsPayload] = await Promise.all([
-    fetchJson(`${BASE}?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=20&p=1`),
-    fetchJson(`${BASE}?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
-    fetchJson(`${BASE}?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
-    fetchJson(`${BASE}?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`),
+    fetchJson(`${BASE}?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=20&p=1`, signal),
+    fetchJson(`${BASE}?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`, signal),
+    fetchJson(`${BASE}?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`, signal),
+    fetchJson(`${BASE}?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&n=6&p=1`, signal),
   ]);
 
   const currentYear = new Date().getFullYear();
@@ -317,7 +326,7 @@ async function searchAll(query) {
   return setCached(cacheKey, result);
 }
 
-async function getHomeFeed() {
+async function getHomeFeed({ signal } = {}) {
   const cacheKey = 'home';
   const hit = getCached(cacheKey);
   if (hit) return hit;
@@ -325,9 +334,9 @@ async function getHomeFeed() {
   const year = new Date().getFullYear();
   const languages = ['hindi', 'telugu', 'english'];
   const [launch, charts, releaseResults] = await Promise.all([
-    fetchJson(`${BASE}?__call=webapi.getLaunchData&_format=json&_marker=0&api_version=4&ctx=web6dot0`),
-    fetchJson(`${BASE}?__call=content.getCharts&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1`),
-    Promise.allSettled(languages.map((language) => getLatestAlbums(language, year))),
+    fetchJson(`${BASE}?__call=webapi.getLaunchData&_format=json&_marker=0&api_version=4&ctx=web6dot0`, signal),
+    fetchJson(`${BASE}?__call=content.getCharts&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=10&p=1`, signal),
+    Promise.allSettled(languages.map((language) => getLatestAlbums(language, year, signal))),
   ]);
 
   const releaseFailures = releaseResults

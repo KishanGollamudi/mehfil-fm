@@ -19,7 +19,7 @@ FROM node:20-bookworm-slim AS runtime
 # the healthcheck needs (curl) and clean up in a single layer.
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends curl ca-certificates \
+ && apt-get install -y --no-install-recommends curl ca-certificates yt-dlp \
  && rm -rf /var/lib/apt/lists/*
 
 # Strip the global npm/corepack/yarn tooling — the container runs
@@ -35,7 +35,8 @@ RUN rm -rf \
 WORKDIR /app
 COPY --from=backend-builder /app/node_modules ./node_modules
 COPY package*.json ./
-COPY server.js db.js jiosaavn.js themes.js subsonic.js ./
+COPY server.js db.js jiosaavn.js catalog.js themes.js subsonic.js ./
+COPY providers ./providers
 COPY --from=frontend-builder /frontend/dist ./public
 COPY public/admin.html public/manifest.json public/sw.js ./public/
 RUN mkdir -p /app/data && chown -R node:node /app

@@ -11,10 +11,11 @@ const fastifyStatic = require('@fastify/static');
 
 const db = require('./db');
 const themes = require('./themes');
+const { search } = require('./jiosaavn');
 const {
-  isValidSongId, resolveAudioUrl, search,
+  isValidSongId, resolveAudioUrl,
   getHomeFeed, searchAll, getAlbumById, getArtistById, getPlaylistById, getRecommendations,
-} = require('./jiosaavn');
+} = require('./catalog');
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
@@ -24,6 +25,7 @@ const ALLOW_PUBLIC_REGISTRATION = process.env.ALLOW_PUBLIC_REGISTRATION === 'tru
 const ROOT_ADMIN = process.env.ADMIN_USERNAME || 'KishanGollamudi';
 
 const authAttempts = new Map();
+const lyricsCache = new Map();
 
 // ── Session helpers ──────────────────────────────────────────────────────────
 
@@ -347,6 +349,93 @@ async function createServer() {
       if (tracks.length >= 25) break;
     }
     return reply.send({ theme: { ...theme, queries: undefined }, tracks });
+  });
+
+  app.get('/api/lyrics', { preHandler: requireAuth }, async (request, reply) => {
+    const track = typeof request.query.track === 'string' ? request.query.track.trim() : '';
+    const artist = typeof request.query.artist === 'string' ? request.query.artist.trim() : '';
+    const album = typeof request.query.album === 'string' ? request.query.album.trim() : '';
+    const duration = typeof request.query.duration === 'string' ? request.query.duration.trim() : '';
+    if (!track || !artist) return reply.code(400).send({ error: 'Track and artist are required' });
+
+    for (const [key, entry] of lyricsCache) {
+      if (entry.expiresAt <= Date.now()) lyricsCache.delete(key);
+    }
+    const cacheKey = JSON.stringify([track, artist, album, duration]);
+    const cached = lyricsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value ? reply.send(cached.value) : reply.code(404).send({ error: 'Lyrics not found' });
+    }
+    if (cached) lyricsCache.delete(cacheKey);
+
+    try {
+      const headers = { 'User-Agent': 'mehfil-fm/1.0' };
+      const params = new URLSearchParams({ track, artist });
+      if (album) params.set('album', album);
+      if (duration) params.set('duration', duration);
+      let response = await fetch(`https://lrclib.net/api/get?${params}`, { headers });
+      if (response.status === 404) {
+        response = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(`${track} ${artist}`)}`, { headers });
+      }
+      if (!response.ok) {
+        if (response.status === 404) {
+          lyricsCache.set(cacheKey, { value: null, expiresAt: Date.now() + 24 * 60 * 60_000 });
+          return reply.code(404).send({ error: 'Lyrics not found' });
+        }
+        return reply.code(502).send({ error: 'Lyrics service unavailable' });
+      }
+      const payload = await response.json();
+      const items = Array.isArray(payload) ? payload : [payload];
+      const item = items.find((entry) => entry && (
+        entry.instrumental || entry.plainLyrics || entry.syncedLyrics
+      ));
+      const hasLyrics = Boolean(item);
+      const lyrics = hasLyrics && {
+        plainLyrics: item.plainLyrics || '',
+        syncedLyrics: item.syncedLyrics || '',
+        instrumental: Boolean(item.instrumental),
+      };
+      lyricsCache.set(cacheKey, {
+        value: lyrics,
+        expiresAt: Date.now() + 24 * 60 * 60_000,
+      });
+      if (!lyrics) return reply.code(404).send({ error: 'Lyrics not found' });
+      return reply.send(lyrics);
+    } catch (error) {
+      request.log.error({ err: error }, 'Lyrics lookup failed');
+      return reply.code(502).send({ error: 'Lyrics service unavailable' });
+    }
+  });
+
+  app.get('/api/live-radio', { preHandler: requireAuth }, async (request, reply) => {
+    const tag = typeof request.query.tag === 'string' ? request.query.tag.trim() : '';
+    if (!tag) return reply.code(400).send({ error: 'Radio tag is required' });
+    try {
+      const params = new URLSearchParams({
+        tag,
+        limit: '15',
+        hidebroken: 'true',
+        order: 'votes',
+        reverse: 'true',
+      });
+      const response = await fetch(
+        `https://de1.api.radio-browser.info/json/stations/search?${params}`,
+        { headers: { 'User-Agent': 'mehfil-fm/1.0' } },
+      );
+      if (!response.ok) return reply.code(502).send({ error: 'Radio service unavailable' });
+      const stations = await response.json();
+      return reply.send(stations.map((station) => ({
+        id: station.stationuuid || '',
+        name: station.name || '',
+        streamUrl: station.url_resolved || '',
+        artworkUrl: station.favicon || '',
+        countrycode: station.countrycode || '',
+        bitrate: Number(station.bitrate) || 0,
+      })));
+    } catch (error) {
+      request.log.error({ err: error }, 'Live radio lookup failed');
+      return reply.code(502).send({ error: 'Radio service unavailable' });
+    }
   });
 
   // ── Catalog ────────────────────────────────────────────────────────────────

@@ -8,10 +8,10 @@ const execFileAsync = promisify(execFile);
 const YT_DLP = process.env.YT_DLP_PATH || 'yt-dlp';
 const homePlaylists = new Map();
 
-async function runYtDlp(args, { signal, timeout = 2500 } = {}) {
+async function runYtDlp(args, { signal, timeout = 15_000 } = {}) {
   const { stdout } = await execFileAsync(YT_DLP, args, {
     encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: 10 * 1024 * 1024,
     signal,
     timeout,
     windowsHide: true,
@@ -38,11 +38,25 @@ function normalizeEntry(entry) {
 }
 
 async function searchTracks(query, { signal } = {}) {
-  const output = await runYtDlp([
+  const args = [
     '--dump-single-json', '--flat-playlist', '--no-warnings', '--skip-download',
     `ytsearch10:${query}`,
-  ], { signal, timeout: 2800 });
-  const payload = JSON.parse(output);
+  ];
+  let payload;
+  try {
+    payload = JSON.parse(await runYtDlp(args, { signal, timeout: 15_000 }));
+  } catch (error) {
+    if (error.signal !== 'SIGTERM' || !error.stdout) throw error;
+    try {
+      payload = JSON.parse(String(error.stdout));
+    } catch {
+      throw error;
+    }
+    if (!Array.isArray(payload?.entries)) throw error;
+  }
+  if (!Array.isArray(payload?.entries)) {
+    throw new Error('yt-dlp search returned invalid JSON without entries');
+  }
   return (payload.entries || []).map(normalizeEntry).filter(Boolean);
 }
 

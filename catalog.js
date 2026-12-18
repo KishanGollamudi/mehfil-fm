@@ -413,13 +413,18 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
   const expectedTitle = normalizeText(cleanTrackTitle(title));
   const expectedArtist = normalizeText(primaryArtist(artist));
   if (!expectedTitle) return null;
-  const expectedTokens = new Set(expectedTitle.split(' ').filter(Boolean));
+  const expectedWords = expectedTitle.split(' ').filter(Boolean);
+  const expectedTokens = new Set(expectedWords);
   const ranked = tracks.map((track) => {
     const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
     const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
     const sharedTokens = [...expectedTokens].filter((token) => trackTokens.has(token)).length;
     const titleSimilarity = sharedTokens / Math.max(expectedTokens.size, trackTokens.size, 1);
     const exactTitle = trackTitle === expectedTitle;
+    const phraseMatch = trackTitle === expectedTitle
+      || trackTitle.startsWith(`${expectedTitle} `)
+      || trackTitle.endsWith(` ${expectedTitle}`)
+      || trackTitle.includes(` ${expectedTitle} `);
     const trackArtist = normalizeText(itemArtist(track, 'song'));
     const artistMatch = expectedArtist && (
       trackArtist === expectedArtist ||
@@ -429,15 +434,15 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
     const durationDifference = candidate.duration && track.duration
       ? Math.abs(Number(candidate.duration) - Number(track.duration))
       : 0;
-    const score = (exactTitle ? 100 : titleSimilarity * 70)
+    const score = (exactTitle ? 100 : phraseMatch ? 90 : titleSimilarity * 70)
       + (artistMatch ? 40 : expectedArtist ? -20 : 0)
       + (durationDifference <= 20 ? 5 : durationDifference > 60 ? -5 : 0)
       + Math.log10(Number(track.playCount) + 1);
-    return { track, score, exactTitle, titleSimilarity, artistMatch };
+    return { track, score, exactTitle, phraseMatch, titleSimilarity, artistMatch };
   }).sort((a, b) => b.score - a.score);
   const best = ranked[0];
   if (!best) return null;
-  if (best.exactTitle) return best.track;
+  if (best.exactTitle || (best.phraseMatch && expectedWords.length > 1)) return best.track;
   if ((best.titleSimilarity >= 0.5 && best.artistMatch)
       || (best.titleSimilarity >= 0.75 && expectedTokens.size > 2)) return best.track;
   return null;
@@ -539,7 +544,12 @@ async function resolveAudioUrl(id, {
       );
       const match = bestMatchingTrack(matches, candidate, cleanTitle, cleanArtist);
       if (match?.audioUrl) return upgradeHttpToHttps(match.audioUrl);
-      recordFailure('jiosaavn', stage, 'No matching track found');
+      const topTitles = matches.slice(0, 2).map((track) => itemTitle(track));
+      recordFailure(
+        'jiosaavn',
+        stage,
+        `No matching track found; resultCount=${matches.length}; topTitles=${JSON.stringify(topTitles)}`,
+      );
     } catch (error) {
       recordFailure('jiosaavn', stage, error);
     }

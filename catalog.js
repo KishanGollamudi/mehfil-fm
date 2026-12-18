@@ -59,6 +59,35 @@ function normalizeText(value) {
     .trim();
 }
 
+// ── Track-title cleanup for fallback lookups ──────────────────────────────────────
+/**
+ * Strip parenthetical/bracketed suffixes, quotes, colons and collapse whitespace
+ * from a track title for fallback catalog lookups.
+ * Examples:
+ *   'FA FA FA (From "O.M: Operation Mole")'          → 'FA FA FA'
+ *   "Don't Stop (Audio)"                              → 'Don't Stop'
+ *   'Song: Title (Remix)'                             → 'Song Title'
+ *   'Album Track (Live)'                              → 'Album Track'
+ */
+function cleanTrackTitle(title) {
+  if (!title) return '';
+  let cleaned = String(title);
+  // Remove bracketed content [like this]
+  cleaned = cleaned.replace(/\[[^\]]*\]/g, '');
+  // Remove parenthetical content (like this) — but keep outermost if truly standalone
+  cleaned = cleaned.replace(/\([^)]*\)/g, '');
+  // Remove trailing subtitle-like phrases after hyphen: " - Original Motion Picture Soundtrack"
+  cleaned = cleaned.replace(/-\s*(?:Original\s+Motion\s+Picture\s+Soundtrack|Remaster|Live|Radio|Edit|Remix|Version|Audio|HD|Explicit)?\s*$/i, '');
+  // Remove everything after colon (often used as "Title: Subtitle")
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0) cleaned = cleaned.substring(0, colonIdx);
+  // Remove quotes
+  cleaned = cleaned.replace(/['"]/g, '');
+  // Collapse whitespace and trim
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
 function itemTitle(item) {
   return String(item.title || item.name || item.trackName || '');
 }
@@ -388,6 +417,7 @@ async function resolveAudioUrl(id) {
   const errors = [];
   let candidate = cached?.expiresAt > Date.now() ? cached.track : null;
 
+  // ── Normal provider resolution ──────────────────────────────────────────────
   if (!candidate && parsed) {
     try {
       candidate = await providerByName.get(parsed.source).getTrack(parsed.providerId);
@@ -397,6 +427,67 @@ async function resolveAudioUrl(id) {
     }
   }
 
+  // ── HTTP → HTTPS upgrade for any audio URL we encounter ───────────────────────
+  function upgradeHttpToHttps(url) {
+    if (typeof url !== 'string') return url;
+    return url.replace(/^http:\/\//i, 'https://');
+  }
+
+  // ── Fallback JioSaavn search with cleaned title ──────────────────────────────
+  async function tryJioSaavnFallback(cleanTitle, artist) {
+    if (!cleanTitle.trim()) return null;
+    try {
+      const jioMatches = await jiosaavn.search(`${cleanTitle} ${artist}`, 10);
+      const jioMatch = bestMatchingTrack(jioMatches, { title: cleanTitle, artist });
+      if (jioMatch?.audioUrl) {
+        const httpsUrl = upgradeHttpToHttps(jioMatch.audioUrl);
+        if (httpsUrl) return httpsUrl;
+      }
+    } catch (error) {
+      errors.push(error);
+    }
+    return null;
+  }
+
+  // ── Primary resolution path ─────────────────────────────────────────────────
+  if (candidate) {
+    // Direct candidate audioUrl (from provider like Deezer) — upgrade http→https
+    if (candidate.audioUrl) {
+      const httpsUrl = upgradeHttpToHttps(candidate.audioUrl);
+      if (httpsUrl) return httpsUrl;
+    }
+    // Fallback: JioSaavn search with original title
+    try {
+      const jioMatches = await jiosaavn.search(`${candidate.title} ${candidate.artist}`, 10);
+      const jioMatch = bestMatchingTrack(jioMatches, candidate);
+      if (jioMatch?.audioUrl) {
+        const httpsUrl = upgradeHttpToHttps(jioMatch.audioUrl);
+        if (httpsUrl) return httpsUrl;
+      }
+    } catch (error) {
+      errors.push(error);
+    }
+
+    // ── Fallback: search with cleaned title + artist, then clean title only ────
+    const cleanTitle = cleanTrackTitle(candidate.title);
+    const cleanArtist = normalizeText(candidate.artist || '');
+    try {
+      const fallbackUrl = await tryJioSaavnFallback(cleanTitle, cleanArtist);
+      if (fallbackUrl) return fallbackUrl;
+    } catch (error) {
+      errors.push(error);
+    }
+
+    // ── Fallback: search with clean title only (artist-scoped may miss) ────────
+    try {
+      const fallbackUrl2 = await tryJioSaavnFallback(cleanTitle, '');
+      if (fallbackUrl2) return fallbackUrl2;
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+
+  // ── YouTube Music path ──────────────────────────────────────────────────────
   if (!parsed) {
     try {
       return await jiosaavn.resolveAudioUrl(id);
@@ -405,32 +496,30 @@ async function resolveAudioUrl(id) {
     }
   }
 
-  if (candidate) {
-    try {
-      const jioMatches = await jiosaavn.search(`${candidate.title} ${candidate.artist}`, 10);
-      const jioMatch = bestMatchingTrack(jioMatches, candidate);
-      if (jioMatch?.audioUrl) return jioMatch.audioUrl;
-    } catch (error) {
-      errors.push(error);
-    }
-
-    try {
-      const matches = await providerByName.get('ytmusic').searchTracks(`${candidate.title} ${candidate.artist}`);
-      const match = bestMatchingTrack(matches, candidate);
-      if (match) return await providerByName.get('ytmusic').resolveTrack(match.id);
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
+  // ── ytmusic parsed ID resolution ────────────────────────────────────────────
   if (parsed?.source === 'ytmusic') {
     try {
-      return await providerByName.get('ytmusic').resolveTrack(parsed.providerId);
+      const httpsUrl = upgradeHttpToHttps(
+        await providerByName.get('ytmusic').resolveTrack(parsed.providerId)
+      );
+      if (httpsUrl) return httpsUrl;
     } catch (error) {
       errors.push(error);
     }
   }
-  throw new AggregateError(errors, 'Unable to resolve audio from JioSaavn or YouTube Music');
+
+  // ── Log detailed failure information for tracing ────────────────────────────
+  const logTitle = candidate ? cleanTrackTitle(candidate.title) : '';
+  const logArtist = candidate ? normalizeText(candidate.artist || '') : '';
+  request.log.error({
+    id,
+    originalTitle: candidate?.title,
+    cleanTitle: logTitle,
+    artist: logArtist,
+    errors: errors.map((e) => e.message),
+  }, 'Audio resolution failed after all providers');
+
+  throw new AggregateError(errors, 'Unable to resolve audio stream');
 }
 
 async function getRecommendations(songId, context = {}) {

@@ -126,38 +126,71 @@ async function createServer() {
       reply.code(400).send({ error: 'Invalid song ID' });
       return null;
     }
+    let title = '';
+    let artist = '';
+    request.log.info({ id }, 'Resolving audio stream');
     try {
-      return await resolveAudioUrl(id);
+      return await resolveAudioUrl(id, {
+        title: request.query?.title || request.query?.track || '',
+        artist: request.query?.artist || '',
+        duration: request.query?.duration || 0,
+        onTrackResolved: (track) => {
+          title = track.title;
+          artist = track.artist;
+          request.log.info({ id, title, artist }, 'Resolved stream track metadata');
+        },
+        onProviderFailure: (failure) => {
+          request.log.warn({
+            id,
+            title,
+            artist,
+            provider: failure.provider,
+            stage: failure.stage,
+            status: failure.status,
+            reason: failure.reason,
+          }, 'Audio provider resolution failed');
+        },
+      });
     } catch (error) {
-      request.log.error({ err: error }, 'Unable to resolve JioSaavn audio URL');
-      reply.code(502).send({ error: 'Unable to resolve audio stream' });
+      title = error.track?.title || title;
+      artist = error.track?.artist || artist;
+      const failures = error.failures || [];
+      const reason = failures.length
+        ? failures.map((failure) => (
+          `${failure.provider} ${failure.stage}: ${failure.reason}${failure.status ? ` (HTTP ${failure.status})` : ''}`
+        )).join('; ').slice(0, 500)
+        : error.message || 'All audio providers failed';
+      request.log.error({ id, title, artist, failures, err: error }, 'Unable to resolve audio stream');
+      reply.code(502).send({ error: 'Unable to resolve audio stream', reason });
       return null;
     }
   }
 
-  app.get('/stream', async (request, reply) => {
+  async function redirectStream(request, reply) {
     const audioUrl = await resolveStreamId(request, reply);
     if (!audioUrl) return reply;
     return reply.redirect(audioUrl);
-  });
+  }
 
-  app.get('/stream/:id', async (request, reply) => {
-    const audioUrl = await resolveStreamId(request, reply);
-    if (!audioUrl) return reply;
-    return reply.redirect(audioUrl);
-  });
+  app.get('/stream', redirectStream);
+  app.get('/stream/:id', redirectStream);
+  app.get('/api/stream', redirectStream);
+  app.get('/api/stream/:id', redirectStream);
 
   async function proxyStream(request, reply) {
     const id = request.params?.id || request.query?.id || request.query?.videoId;
     if (!id || !isValidSongId(id)) return reply.code(400).send({ error: 'Invalid song ID' });
     try {
-      const audioUrl = await resolveAudioUrl(id);
+      const audioUrl = await resolveStreamId(request, reply);
+      if (!audioUrl) return reply;
       const headers = {};
       const range = request.headers.range;
       if (range) headers.Range = range;
       const upstream = await fetch(audioUrl, { headers });
       if (!upstream.ok) {
-        return reply.code(upstream.status || 502).send({ error: 'Unable to proxy audio stream' });
+        const reason = `Audio upstream returned HTTP ${upstream.status}`;
+        request.log.error({ id, status: upstream.status }, reason);
+        return reply.code(502).send({ error: 'Unable to proxy audio stream', reason });
       }
       reply.header('Content-Type', upstream.headers.get('content-type') || 'audio/mp4');
       reply.header('Accept-Ranges', 'bytes');
@@ -169,7 +202,10 @@ async function createServer() {
       return reply.send(upstream.body);
     } catch (error) {
       request.log.error({ err: error }, 'Unable to proxy JioSaavn audio URL');
-      return reply.code(502).send({ error: 'Unable to proxy audio stream' });
+      return reply.code(502).send({
+        error: 'Unable to proxy audio stream',
+        reason: error.message || 'Audio proxy request failed',
+      });
     }
   }
 

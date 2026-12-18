@@ -44,7 +44,15 @@ async function callProvider(provider, method, ...args) {
 
 function rememberTracks(tracks) {
   const expiresAt = Date.now() + TRACK_CACHE_TTL_MS;
-  for (const track of tracks) trackCache.set(track.id, { track, expiresAt });
+  for (const track of tracks) {
+    const entry = { track, expiresAt };
+    trackCache.set(track.id, entry);
+    const providerMatch = /^(ytmusic|deezer)_{1,2}(.+)$/.exec(track.id || '');
+    if (providerMatch) {
+      trackCache.set(`${providerMatch[1]}__${providerMatch[2]}`, entry);
+      trackCache.set(`${providerMatch[1]}_${providerMatch[2]}`, entry);
+    }
+  }
   for (const [id, entry] of trackCache) {
     if (entry.expiresAt <= Date.now()) trackCache.delete(id);
   }
@@ -357,7 +365,7 @@ async function getHomeFeed() {
 }
 
 function parseProviderId(id) {
-  const match = /^(ytmusic|deezer)__([^]+)$/.exec(id);
+  const match = /^(ytmusic|deezer)_{1,2}(.+)$/.exec(id);
   return match ? { source: match[1], providerId: match[2] } : null;
 }
 
@@ -401,125 +409,198 @@ async function getPlaylistById(id) {
   return jiosaavn.getPlaylistById(id);
 }
 
-function bestMatchingTrack(tracks, candidate) {
-  const key = itemIdentity(candidate, 'song');
-  const titleKey = normalizeText(itemTitle(candidate));
-  const artistKey = normalizeText(itemArtist(candidate, 'song'));
-  return tracks.find((track) => itemIdentity(track, 'song') === key)
-    || tracks.find((track) => itemIdentity(track, 'song').startsWith(`${titleKey}|`)
-      && normalizeText(itemArtist(track, 'song')).includes(artistKey));
+function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(candidate)), artist = itemArtist(candidate, 'song')) {
+  const expectedTitle = normalizeText(cleanTrackTitle(title));
+  const expectedArtist = normalizeText(primaryArtist(artist));
+  if (!expectedTitle) return null;
+  const expectedTokens = new Set(expectedTitle.split(' ').filter(Boolean));
+  const ranked = tracks.map((track) => {
+    const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
+    const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
+    const sharedTokens = [...expectedTokens].filter((token) => trackTokens.has(token)).length;
+    const titleSimilarity = sharedTokens / Math.max(expectedTokens.size, trackTokens.size, 1);
+    const exactTitle = trackTitle === expectedTitle;
+    const trackArtist = normalizeText(itemArtist(track, 'song'));
+    const artistMatch = expectedArtist && (
+      trackArtist === expectedArtist ||
+      trackArtist.includes(expectedArtist) ||
+      expectedArtist.includes(trackArtist)
+    );
+    const durationDifference = candidate.duration && track.duration
+      ? Math.abs(Number(candidate.duration) - Number(track.duration))
+      : 0;
+    const score = (exactTitle ? 100 : titleSimilarity * 70)
+      + (artistMatch ? 40 : expectedArtist ? -20 : 0)
+      + (durationDifference <= 20 ? 5 : durationDifference > 60 ? -5 : 0)
+      + Math.log10(Number(track.playCount) + 1);
+    return { track, score, exactTitle, titleSimilarity, artistMatch };
+  }).sort((a, b) => b.score - a.score);
+  const best = ranked[0];
+  if (!best) return null;
+  if (best.exactTitle) return best.track;
+  if ((best.titleSimilarity >= 0.5 && best.artistMatch)
+      || (best.titleSimilarity >= 0.75 && expectedTokens.size > 2)) return best.track;
+  return null;
 }
 
-async function resolveAudioUrl(id) {
+async function resolveAudioUrl(id, {
+  title: suppliedTitle = '',
+  artist: suppliedArtist = '',
+  duration: suppliedDuration = 0,
+  onTrackResolved = () => {},
+  onProviderFailure = () => {},
+} = {}) {
   if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) throw new TypeError('Invalid song ID');
-  const cached = trackCache.get(id);
   const parsed = parseProviderId(id);
+  const canonicalId = parsed ? `${parsed.source}__${parsed.providerId}` : id;
+  const cached = trackCache.get(id) || trackCache.get(canonicalId);
   const errors = [];
+  const failures = [];
   let candidate = cached?.expiresAt > Date.now() ? cached.track : null;
+  const recordFailure = (provider, stage, error) => {
+    const reason = error instanceof Error ? error.message : String(error);
+    const status = Number(error?.statusCode || error?.status)
+      || Number(reason.match(/\bHTTP\s+(\d{3})\b/i)?.[1])
+      || Number(reason.match(/\b(?:status|failed)\s*\(?(\d{3})\)?/i)?.[1])
+      || Number(reason.match(/\((\d{3})\)/)?.[1])
+      || null;
+    const failure = { provider, stage, reason, status };
+    failures.push(failure);
+    if (error instanceof Error) errors.push(error);
+    onProviderFailure(failure);
+  };
+  const withTimeout = async (promise, provider, timeoutMs) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${provider} timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const upgradeHttpToHttps = (url) => (
+    typeof url === 'string' ? url.replace(/^http:\/\//i, 'https://') : url
+  );
 
-  // ── Normal provider resolution ──────────────────────────────────────────────
   if (!candidate && parsed) {
     try {
-      candidate = await providerByName.get(parsed.source).getTrack(parsed.providerId);
+      const provider = providerByName.get(parsed.source);
+      candidate = await provider.getTrack(parsed.providerId);
       if (candidate) rememberTracks([candidate]);
     } catch (error) {
-      errors.push(error);
+      recordFailure(parsed.source, 'track metadata', error);
     }
   }
 
-  // ── HTTP → HTTPS upgrade for any audio URL we encounter ───────────────────────
-  function upgradeHttpToHttps(url) {
-    if (typeof url !== 'string') return url;
-    return url.replace(/^http:\/\//i, 'https://');
+  if (!candidate && String(suppliedTitle).trim()) {
+    candidate = {
+      id,
+      source: parsed?.source || '',
+      title: String(suppliedTitle).trim(),
+      artist: String(suppliedArtist || '').trim(),
+      duration: Number(suppliedDuration) || 0,
+      playCount: 0,
+    };
+    rememberTracks([candidate]);
   }
 
-  // ── Fallback JioSaavn search with cleaned title ──────────────────────────────
-  async function tryJioSaavnFallback(cleanTitle, artist) {
-    if (!cleanTitle.trim()) return null;
+  if (candidate) {
+    onTrackResolved({
+      title: cleanTrackTitle(candidate.title),
+      artist: primaryArtist(candidate.artist || ''),
+    });
+  }
+
+  if (candidate?.audioUrl) return upgradeHttpToHttps(candidate.audioUrl);
+
+  if (!parsed) {
     try {
-      const jioMatches = await jiosaavn.search(`${cleanTitle} ${artist}`, 10);
-      const jioMatch = bestMatchingTrack(jioMatches, { title: cleanTitle, artist });
-      if (jioMatch?.audioUrl) {
-        const httpsUrl = upgradeHttpToHttps(jioMatch.audioUrl);
-        if (httpsUrl) return httpsUrl;
-      }
+      const audioUrl = await jiosaavn.resolveAudioUrl(id);
+      if (audioUrl) return upgradeHttpToHttps(audioUrl);
     } catch (error) {
-      errors.push(error);
+      recordFailure('jiosaavn', 'direct resolution', error);
+    }
+  }
+
+  const cleanTitle = candidate ? cleanTrackTitle(candidate.title) : '';
+  const cleanArtist = candidate ? primaryArtist(candidate.artist || '') : '';
+
+  async function tryJioSaavn(query, stage) {
+    if (!query.trim()) return null;
+    try {
+      const matches = await withTimeout(
+        jiosaavn.search(query, 20),
+        'JioSaavn',
+        7000,
+      );
+      const match = bestMatchingTrack(matches, candidate, cleanTitle, cleanArtist);
+      if (match?.audioUrl) return upgradeHttpToHttps(match.audioUrl);
+      recordFailure('jiosaavn', stage, 'No matching track found');
+    } catch (error) {
+      recordFailure('jiosaavn', stage, error);
     }
     return null;
   }
 
-  // ── Primary resolution path ─────────────────────────────────────────────────
   if (candidate) {
-    // Direct candidate audioUrl (from provider like Deezer) — upgrade http→https
-    if (candidate.audioUrl) {
-      const httpsUrl = upgradeHttpToHttps(candidate.audioUrl);
-      if (httpsUrl) return httpsUrl;
-    }
-    // Fallback: JioSaavn search with original title
-    try {
-      const jioMatches = await jiosaavn.search(`${candidate.title} ${candidate.artist}`, 10);
-      const jioMatch = bestMatchingTrack(jioMatches, candidate);
-      if (jioMatch?.audioUrl) {
-        const httpsUrl = upgradeHttpToHttps(jioMatch.audioUrl);
-        if (httpsUrl) return httpsUrl;
+    const artistSearchUrl = await tryJioSaavn(`${cleanTitle} ${cleanArtist}`, 'clean title + artist');
+    if (artistSearchUrl) return artistSearchUrl;
+
+    const titleOnlyUrl = await tryJioSaavn(cleanTitle, 'clean title only');
+    if (titleOnlyUrl) return titleOnlyUrl;
+
+    const ytmusic = providerByName.get('ytmusic');
+    if (parsed?.source === 'ytmusic') {
+      try {
+        const audioUrl = await ytmusic.resolveTrack(parsed.providerId);
+        if (audioUrl) return upgradeHttpToHttps(audioUrl);
+      } catch (error) {
+        recordFailure('ytmusic', 'direct resolution', error);
       }
-    } catch (error) {
-      errors.push(error);
     }
 
-    // ── Fallback: search with cleaned title + artist, then clean title only ────
-    const cleanTitle = cleanTrackTitle(candidate.title);
-    const cleanArtist = normalizeText(candidate.artist || '');
-    try {
-      const fallbackUrl = await tryJioSaavnFallback(cleanTitle, cleanArtist);
-      if (fallbackUrl) return fallbackUrl;
-    } catch (error) {
-      errors.push(error);
+    for (const [query, stage] of [
+      [`${cleanTitle} ${cleanArtist}`.trim(), 'clean title + artist search'],
+      [cleanTitle, 'clean title search'],
+    ]) {
+      if (!query) continue;
+      try {
+        const matches = await ytmusic.searchTracks(query);
+        const match = bestMatchingTrack(matches, candidate, cleanTitle, cleanArtist);
+        if (match) {
+          const audioUrl = await ytmusic.resolveTrack(match.id);
+          if (audioUrl) return upgradeHttpToHttps(audioUrl);
+        }
+        recordFailure('ytmusic', stage, 'No matching playable track found');
+      } catch (error) {
+        recordFailure('ytmusic', stage, error);
+      }
     }
-
-    // ── Fallback: search with clean title only (artist-scoped may miss) ────────
+  } else if (parsed?.source === 'ytmusic') {
     try {
-      const fallbackUrl2 = await tryJioSaavnFallback(cleanTitle, '');
-      if (fallbackUrl2) return fallbackUrl2;
+      const audioUrl = await providerByName.get('ytmusic').resolveTrack(parsed.providerId);
+      if (audioUrl) return upgradeHttpToHttps(audioUrl);
     } catch (error) {
-      errors.push(error);
+      recordFailure('ytmusic', 'direct resolution', error);
     }
   }
 
-  // ── YouTube Music path ──────────────────────────────────────────────────────
-  if (!parsed) {
-    try {
-      return await jiosaavn.resolveAudioUrl(id);
-    } catch (error) {
-      errors.push(error);
-    }
+  if (!candidate && parsed?.source !== 'ytmusic'
+      && !failures.some((failure) => failure.stage === 'track metadata')) {
+    recordFailure(parsed?.source || 'catalog', 'track metadata', 'No track metadata available');
   }
 
-  // ── ytmusic parsed ID resolution ────────────────────────────────────────────
-  if (parsed?.source === 'ytmusic') {
-    try {
-      const httpsUrl = upgradeHttpToHttps(
-        await providerByName.get('ytmusic').resolveTrack(parsed.providerId)
-      );
-      if (httpsUrl) return httpsUrl;
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
-  // ── Log detailed failure information for tracing ────────────────────────────
-  const logTitle = candidate ? cleanTrackTitle(candidate.title) : '';
-  const logArtist = candidate ? normalizeText(candidate.artist || '') : '';
-  request.log.error({
-    id,
-    originalTitle: candidate?.title,
-    cleanTitle: logTitle,
-    artist: logArtist,
-    errors: errors.map((e) => e.message),
-  }, 'Audio resolution failed after all providers');
-
-  throw new AggregateError(errors, 'Unable to resolve audio stream');
+  const failure = new AggregateError(errors, 'Unable to resolve audio stream');
+  failure.failures = failures;
+  failure.track = candidate ? {
+    title: cleanTrackTitle(candidate.title),
+    artist: primaryArtist(candidate.artist || ''),
+  } : null;
+  throw failure;
 }
 
 async function getRecommendations(songId, context = {}) {

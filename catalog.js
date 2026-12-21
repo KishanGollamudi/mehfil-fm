@@ -1,5 +1,7 @@
 'use strict';
 
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const jiosaavn = require('./jiosaavn');
 const providers = [
   require('./providers/jiosaavn'),
@@ -7,6 +9,7 @@ const providers = [
   require('./providers/deezer'),
 ];
 const { primaryArtist } = require('./providers/normalize');
+const execFileAsync = promisify(execFile);
 
 const PROVIDER_TIMEOUT_MS = 3000;
 const HOME_CACHE_TTL_MS = 15 * 60_000;
@@ -15,6 +18,30 @@ const homeCache = { expiresAt: 0, value: null };
 const trackCache = new Map();
 const providerByName = new Map(providers.map((provider) => [provider.name, provider]));
 const PENALTY_PATTERN = /\b(breakcore|sped\s*up|slowed|reverb|nightcore|8d|lofi|lo-fi|mashup|karaoke|tribute|ringtone|instrumental|cover|remix|bootleg|flip|edit|demo|parody|dj\s+mix|status|whatsapp)\b/gi;
+const NON_ORIGINAL_VERSION_KEYWORDS = [
+  'karaoke',
+  'instrumental',
+  'cover',
+  'tribute',
+  'made famous by',
+  'in the style of',
+  'lofi',
+  'lo-fi',
+  '8d',
+  'slowed',
+  'reverb',
+  'ringtone',
+  'bgm',
+  'backing track',
+  'acapella',
+  'acoustic',
+  'remix',
+  'reprise',
+  'piano version',
+  'guitar version',
+  'live',
+  'unplugged',
+];
 
 function enabledProviders() {
   const configured = process.env.CATALOG_PROVIDERS;
@@ -65,6 +92,33 @@ function normalizeText(value) {
     .toLocaleLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
+}
+
+function containsPhrase(text, phrase) {
+  const words = normalizeText(text).split(' ').filter(Boolean);
+  const phraseWords = normalizeText(phrase).split(' ').filter(Boolean);
+  return phraseWords.length > 0
+    && words.some((_, index) => phraseWords.every((word, offset) => words[index + offset] === word));
+}
+
+function isNonOriginalVersion(item, requestedTitle) {
+  const album = typeof item.album === 'string' ? item.album : item.album?.title;
+  const candidateText = [itemTitle(item), album, item.subtitle].filter(Boolean).join(' ');
+  return NON_ORIGINAL_VERSION_KEYWORDS.some((keyword) => (
+    containsPhrase(candidateText, keyword) && !containsPhrase(requestedTitle, keyword)
+  ));
+}
+
+function artistsMatch(expectedArtist, actualArtist) {
+  const expectedTokens = new Set(normalizeText(primaryArtist(expectedArtist))
+    .split(' ')
+    .filter((token) => token.length >= 2 && token !== 'the' && token !== 'and'));
+  const actualTokens = new Set(normalizeText(primaryArtist(actualArtist))
+    .split(' ')
+    .filter((token) => token.length >= 2 && token !== 'the' && token !== 'and'));
+  return expectedTokens.size > 0
+    && expectedTokens.size === actualTokens.size
+    && [...expectedTokens].every((token) => actualTokens.has(token));
 }
 
 // ── Track-title cleanup for fallback lookups ──────────────────────────────────────
@@ -412,24 +466,12 @@ async function getPlaylistById(id) {
 function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(candidate)), artist = itemArtist(candidate, 'song')) {
   const expectedTitle = normalizeText(cleanTrackTitle(title));
   const expectedArtist = normalizeText(primaryArtist(artist));
+  const requestedTitle = itemTitle(candidate) || title;
   if (!expectedTitle) return null;
   const expectedWords = expectedTitle.split(' ').filter(Boolean);
   const expectedTokens = new Set(expectedWords);
-  const expectedArtistTokens = expectedArtist
-    .split(' ')
-    .filter((token) => token.length >= 3);
   const knownArtist = expectedArtist && expectedArtist !== 'unknown artist';
-  const contextWords = (item) => {
-    const album = typeof item.album === 'string' ? item.album : item.album?.title;
-    const parenthetical = [...itemTitle(item).matchAll(/[\[(]([^\])]+)[\])]/g)]
-      .map((match) => match[1]);
-    return normalizeText([album, item.subtitle, ...parenthetical].filter(Boolean).join(' '))
-      .split(' ')
-      .filter((token) => token.length >= 3
-        && !['from', 'the', 'original', 'motion', 'picture', 'soundtrack', 'official', 'audio'].includes(token));
-  };
-  const expectedContext = new Set(contextWords(candidate));
-  const ranked = tracks.map((track) => {
+  const ranked = tracks.filter((track) => !isNonOriginalVersion(track, requestedTitle)).map((track) => {
     const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
     const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
     const sharedTokens = [...expectedTokens].filter((token) => trackTokens.has(token)).length;
@@ -439,9 +481,12 @@ function bestMatchingTrack(tracks, candidate, title = cleanTrackTitle(itemTitle(
       || trackTitle.startsWith(`${expectedTitle} `)
       || trackTitle.endsWith(` ${expectedTitle}`)
       || trackTitle.includes(` ${expectedTitle} `);
-    const trackArtistTokens = new Set(normalizeText(itemArtist(track, 'song')).split(' '));
-    const artistMatch = expectedArtistTokens.some((token) => trackArtistTokens.has(token));
-    const contextMatch = [...expectedContext].some((token) => contextWords(track).includes(token));
+    const trackArtist = itemArtist(track, 'song');
+    const artistMatch = artistsMatch(expectedArtist, trackArtist);
+    const trackAlbum = typeof track.album === 'string' ? track.album : track.album?.title;
+    const hasTrackArtist = normalizeText(trackArtist) && normalizeText(trackArtist) !== 'unknown artist';
+    const contextMatch = Boolean(knownArtist && !hasTrackArtist
+      && containsPhrase([trackAlbum, track.subtitle].filter(Boolean).join(' '), expectedArtist));
     const titleMatch = exactTitle
       || (phraseMatch && expectedWords.length > 1)
       || ((titleSimilarity >= 0.5 && artistMatch)
@@ -574,6 +619,87 @@ async function resolveAudioUrl(id, {
     const titleOnlyUrl = await tryJioSaavn(cleanTitle, 'clean title only');
     if (titleOnlyUrl) return titleOnlyUrl;
 
+    async function tryYtDlp() {
+      const binary = process.env.YT_DLP_PATH || 'yt-dlp';
+      const searchQuery = `ytsearch5:${cleanTitle} ${cleanArtist} official audio`;
+      let entries;
+      try {
+        const { stdout } = await execFileAsync(binary, [
+          '--dump-json',
+          '--no-playlist',
+          '--flat-playlist',
+          searchQuery,
+        ], { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
+        const parseErrors = [];
+        entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
+          try {
+            return [JSON.parse(line)];
+          } catch (error) {
+            parseErrors.push(error);
+            return [];
+          }
+        });
+        if (parseErrors.length) {
+          recordFailure('ytdlp', 'YouTube search metadata', parseErrors[0]);
+        }
+      } catch (error) {
+        recordFailure('ytdlp', 'YouTube search', error);
+        return null;
+      }
+
+      const tracks = entries.map((entry) => {
+        const title = String(entry.title || '');
+        const channel = String(entry.channel || entry.uploader || '');
+        const titleNamesArtist = containsPhrase(title, cleanArtist);
+        const artist = artistsMatch(cleanArtist, channel)
+          ? channel
+          : titleNamesArtist ? cleanArtist : channel;
+        const videoId = String(entry.id || '');
+        const webpageUrl = entry.webpage_url
+          || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
+        return {
+          id: videoId,
+          title,
+          artist,
+          subtitle: channel,
+          webpageUrl,
+        };
+      });
+      const match = bestMatchingTrack(tracks, candidate, cleanTitle, cleanArtist);
+      if (!match?.webpageUrl) {
+        recordFailure(
+          'ytdlp',
+          'YouTube search',
+          `No matching original track found; resultCount=${entries.length}`,
+        );
+        return null;
+      }
+
+      try {
+        const { stdout } = await execFileAsync(binary, [
+          '-f',
+          'bestaudio',
+          '-g',
+          '--no-playlist',
+          match.webpageUrl,
+        ], { timeout: 15_000, maxBuffer: 1024 * 1024 });
+        const audioUrl = stdout.trim().split(/\r?\n/).find((url) => {
+          try {
+            return ['http:', 'https:'].includes(new URL(url).protocol);
+          } catch {
+            return false;
+          }
+        });
+        if (audioUrl) return upgradeHttpToHttps(audioUrl);
+        recordFailure('ytdlp', 'YouTube audio extraction', 'No direct audio URL returned');
+      } catch (error) {
+        recordFailure('ytdlp', 'YouTube audio extraction', error);
+      }
+      return null;
+    }
+
+    const youtubeUrl = await tryYtDlp();
+    if (youtubeUrl) return youtubeUrl;
   }
 
   if (!candidate && parsed?.source !== 'ytmusic'

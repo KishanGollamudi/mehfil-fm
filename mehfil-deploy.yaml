@@ -18,6 +18,23 @@ spec:
           image: <YOUR_IMAGE_REGISTRY>/<REPO>:<TAG>
           ports:
             - containerPort: 3000 # adjust to your app's port
+          env:
+            - name: NAVIDROME_URL
+              value: "http://navidrome.mehfil.svc.cluster.local:4533"
+            # Create navidrome-client in namespace mehfil to enable the fallback:
+            # kubectl create secret generic navidrome-client --from-literal=username=... --from-literal=password=... -n mehfil
+            - name: NAVIDROME_USER
+              valueFrom:
+                secretKeyRef:
+                  name: navidrome-client
+                  key: username
+                  optional: true
+            - name: NAVIDROME_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: navidrome-client
+                  key: password
+                  optional: true
           resources:
             requests:
               memory: "128Mi"

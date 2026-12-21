@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const jiosaavn = require('./jiosaavn');
@@ -618,6 +619,73 @@ async function resolveAudioUrl(id, {
 
     const titleOnlyUrl = await tryJioSaavn(cleanTitle, 'clean title only');
     if (titleOnlyUrl) return titleOnlyUrl;
+
+    async function tryNavidrome() {
+      const baseUrl = String(process.env.NAVIDROME_URL || '').trim().replace(/\/+$/, '');
+      const username = String(process.env.NAVIDROME_USER || '').trim();
+      const password = process.env.NAVIDROME_PASSWORD || '';
+      if (!baseUrl || !username || !password) return null;
+
+      const salt = crypto.randomBytes(8).toString('hex');
+      const token = crypto.createHash('md5').update(`${password}${salt}`).digest('hex');
+      const auth = {
+        u: username,
+        t: token,
+        s: salt,
+        v: '1.16.1',
+        c: 'mehfil-fm',
+        f: 'json',
+      };
+
+      try {
+        const searchParams = new URLSearchParams({
+          ...auth,
+          query: `${cleanTitle} ${cleanArtist}`.trim(),
+          songCount: '10',
+          albumCount: '0',
+          artistCount: '0',
+        });
+        const response = await fetch(`${baseUrl}/rest/search3?${searchParams}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) {
+          throw new Error(`Navidrome search failed with HTTP ${response.status}`);
+        }
+
+        const payload = await response.json();
+        const subsonicResponse = payload['subsonic-response'];
+        if (subsonicResponse?.status !== 'ok') {
+          throw new Error(subsonicResponse?.error?.message || 'Navidrome returned an invalid response');
+        }
+
+        const songs = subsonicResponse.searchResult3?.song;
+        const tracks = (Array.isArray(songs) ? songs : songs ? [songs] : []).map((song) => ({
+          id: String(song.id || ''),
+          title: String(song.title || ''),
+          artist: String(song.artist || ''),
+          album: String(song.album || ''),
+          duration: Number(song.duration) || 0,
+        }));
+        const match = bestMatchingTrack(tracks, candidate, cleanTitle, cleanArtist);
+        if (!match?.id) {
+          recordFailure(
+            'navidrome',
+            'search',
+            `No matching original track found; resultCount=${tracks.length}`,
+          );
+          return null;
+        }
+
+        const streamParams = new URLSearchParams({ ...auth, id: match.id });
+        return `${baseUrl}/rest/stream?${streamParams}`;
+      } catch (error) {
+        recordFailure('navidrome', 'search', error);
+        return null;
+      }
+    }
+
+    const navidromeUrl = await tryNavidrome();
+    if (navidromeUrl) return navidromeUrl;
 
     async function tryYtDlp() {
       const binary = process.env.YT_DLP_PATH || 'yt-dlp';

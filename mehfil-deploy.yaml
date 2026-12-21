@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mehfil
+  namespace: mehfil
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mehfil
+  template:
+    metadata:
+      labels:
+        app: mehfil
+    spec:
+      containers:
+        - name: mehfil
+          image: <YOUR_IMAGE_REGISTRY>/<REPO>:<TAG>
+          ports:
+            - containerPort: 3000 # adjust to your app's port
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mehfil
+  namespace: mehfil
+spec:
+  selector:
+    app: mehfil
+  ports:
+    - port: 80
+      targetPort: 3000 # match containerPort above

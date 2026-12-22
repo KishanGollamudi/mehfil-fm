@@ -46,15 +46,7 @@ function createPlayerContainer() {
     container.id = 'youtube-mini-player';
     container.style.cssText = `
       position: fixed;
-      bottom: 100px;
-      right: 16px;
-      width: ${PLAYER_WIDTH}px;
-      height: ${PLAYER_HEIGHT}px;
-      z-index: 9999;
-      background: #000;
-      border-radius: 8px;
-      overflow: hidden;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+      bottom: -500px; right: -500px; width: ${PLAYER_WIDTH}px; height: ${PLAYER_HEIGHT}px; z-index: -1; opacity: 0.01; pointer-events: none; overflow: hidden;
       display: flex;
       flex-direction: column;
     `;

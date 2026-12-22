@@ -37,6 +37,8 @@ class AudioPlayer {
   getRecommendations = null;
   _usingYouTube = $state(false);
   _youtubePollTimer = null;
+  _prefetchedTrackId = null;
+  _prefetchDebounceTimer = null;
 
   initAudioChain(audioEl) {
     if (!audioEl || this.initialized) return;
@@ -103,6 +105,11 @@ class AudioPlayer {
     this.currentTime = Number.isFinite(t) && t >= 0 ? t : 0;
     const d = this.audioEl.duration;
     this.duration = Number.isFinite(d) && d > 0 ? d : 0;
+
+    // Pre-fetch next track at ~20% progress
+    if (this.duration > 0 && this.currentTime / this.duration >= 0.2) {
+      this.maybePrefetchNextTrack();
+    }
   };
 
   onError = () => {
@@ -133,6 +140,7 @@ class AudioPlayer {
     this.isPlaying = true;
     this.errorMessage = '';
     this._consecutiveErrors = 0;
+    this.maybePrefetchNextTrack();
   };
 
   onPause = () => {
@@ -198,6 +206,7 @@ class AudioPlayer {
           window.youtubePlayerCallbacks.onReady = () => {
             youtubePlayer.play();
             this.isPlaying = true;
+            this.maybePrefetchNextTrack();
           };
           window.youtubePlayerCallbacks.onEnded = () => {
             this._stopYouTubePoll();
@@ -234,6 +243,7 @@ class AudioPlayer {
     try {
       if (this.audioContext?.state === 'suspended') await this.audioContext.resume();
       await this.audioEl.play();
+      this.maybePrefetchNextTrack();
     } catch (error) {
       this.isPlaying = false;
       this.errorMessage = error?.name === 'NotAllowedError'
@@ -249,6 +259,11 @@ class AudioPlayer {
     this.queueExtensionPending = false;
     this.queue = Array.isArray(tracks) ? [...tracks] : [];
     this.playedTrackIds = new Set();
+    this._prefetchedTrackId = null;
+    if (this._prefetchDebounceTimer) {
+      clearTimeout(this._prefetchDebounceTimer);
+      this._prefetchDebounceTimer = null;
+    }
     if (!this.queue.length) {
       this.currentIndex = -1;
       this.skip();
@@ -446,11 +461,43 @@ class AudioPlayer {
     }
   }
 
+  // Silent next-track pre-fetch to warm up backend stream_cache
+  maybePrefetchNextTrack() {
+    if (this._prefetchDebounceTimer) return;
+    if (this.queue.length <= 1) return;
+    if (this.currentIndex < 0 || this.currentIndex + 1 >= this.queue.length) return;
+
+    const nextTrack = this.queue[this.currentIndex + 1];
+    if (!nextTrack?.videoId) return;
+    if (this._prefetchedTrackId === nextTrack.videoId) return;
+
+    this._prefetchDebounceTimer = setTimeout(() => {
+      this._prefetchDebounceTimer = null;
+      const trackToPrefetch = this.queue[this.currentIndex + 1];
+      if (!trackToPrefetch?.videoId) return;
+      if (this._prefetchedTrackId === trackToPrefetch.videoId) return;
+
+      this._prefetchedTrackId = trackToPrefetch.videoId;
+      fetch(`/stream?id=${encodeURIComponent(trackToPrefetch.videoId)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        keepalive: true,
+      }).catch(() => {
+        // Silent failure - pre-fetch is best effort
+      });
+    }, 2000);
+  }
+
   skip() {
     if (this.skipTimer) {
       clearTimeout(this.skipTimer);
       this.skipTimer = null;
     }
+    if (this._prefetchDebounceTimer) {
+      clearTimeout(this._prefetchDebounceTimer);
+      this._prefetchDebounceTimer = null;
+    }
+    this._prefetchedTrackId = null;
     if (this._usingYouTube) {
       youtubePlayer.destroy();
       this._usingYouTube = false;

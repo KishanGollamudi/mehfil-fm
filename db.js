@@ -51,10 +51,19 @@ db.exec(`
     added_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS stream_cache (
+    cache_key TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
   CREATE INDEX IF NOT EXISTS idx_playlists_user_id ON playlists(user_id);
   CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist_id ON playlist_items(playlist_id);
+  CREATE INDEX IF NOT EXISTS idx_stream_cache_expires_at ON stream_cache(expires_at);
 `);
 
 // Idempotent column migrations for existing databases
@@ -88,4 +97,31 @@ if (existingAdmin) {
   `).run(adminUsername, adminHash, adminPassword, Date.now());
 }
 
-module.exports = db;
+// ── Stream Resolution Cache ─────────────────────────────────────────────────────
+
+function getCachedStream(cacheKey) {
+  const now = Date.now();
+  const row = db.prepare('SELECT type, value, expires_at FROM stream_cache WHERE cache_key = ?').get(cacheKey);
+  if (!row) return null;
+  if (row.expires_at <= now) {
+    db.prepare('DELETE FROM stream_cache WHERE cache_key = ?').run(cacheKey);
+    return null;
+  }
+  return { type: row.type, value: row.value };
+}
+
+function setCachedStream(cacheKey, type, value, ttlMs) {
+  const now = Date.now();
+  const expiresAt = now + ttlMs;
+  db.prepare(`
+    INSERT INTO stream_cache (cache_key, type, value, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(cache_key) DO UPDATE SET
+      type = excluded.type,
+      value = excluded.value,
+      created_at = excluded.created_at,
+      expires_at = excluded.expires_at
+  `).run(cacheKey, type, value, now, expiresAt);
+}
+
+module.exports = { db, getCachedStream, setCachedStream };

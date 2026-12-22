@@ -12,6 +12,7 @@ const providers = [
 const { primaryArtist } = require('./providers/normalize');
 const execFileAsync = promisify(execFile);
 const { extendedFallback } = require('./providers/extendedFallback');
+const { getCachedStream, setCachedStream } = require('./db');
 
 const PROVIDER_TIMEOUT_MS = 3000;
 const HOME_CACHE_TTL_MS = 15 * 60_000;
@@ -688,8 +689,23 @@ async function resolveAudioUrl(id, {
     const navidromeUrl = await tryNavidrome();
     if (navidromeUrl) return navidromeUrl;
 
+    // Stream resolution cache (fallback path only - after direct JioSaavn IDs)
+    const cacheKey = `${cleanTitle}|${cleanArtist}|${Math.round(candidate.duration || 0)}`;
+    const cached = getCachedStream(cacheKey);
+    if (cached) {
+      if (cached.type === 'url') return cached.value;
+      if (cached.type === 'youtube') return { type: 'youtube', videoId: cached.value };
+    }
+
     const extendedResult = await extendedFallback(candidate, { onProviderFailure: recordFailure });
-    if (extendedResult) return extendedResult;
+    if (extendedResult) {
+      if (typeof extendedResult === 'string') {
+        setCachedStream(cacheKey, 'url', extendedResult, 24 * 60 * 60 * 1000); // 24 hours for direct URLs
+      } else if (extendedResult?.type === 'youtube' && extendedResult.videoId) {
+        setCachedStream(cacheKey, 'youtube', extendedResult.videoId, 7 * 24 * 60 * 60 * 1000); // 7 days for YouTube videoIds
+      }
+      return extendedResult;
+    }
   }
 
   if (!candidate && parsed?.source !== 'ytmusic'

@@ -167,9 +167,14 @@ async function createServer() {
   }
 
   async function redirectStream(request, reply) {
-    const audioUrl = await resolveStreamId(request, reply);
-    if (!audioUrl) return reply;
-    return reply.redirect(audioUrl);
+    const result = await resolveStreamId(request, reply);
+    if (!result) return reply;
+    if (typeof result === 'object' && result.type === 'youtube' && result.videoId) {
+      // Return JSON for YouTube fallback, especially when Accept: application/json
+      return reply.code(200).send({ type: 'youtube', videoId: result.videoId });
+    }
+    // For 302 redirects, always redirect
+    return reply.redirect(result);
   }
 
   app.get('/stream', redirectStream);

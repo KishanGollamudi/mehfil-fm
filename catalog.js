@@ -11,6 +11,7 @@ const providers = [
 ];
 const { primaryArtist } = require('./providers/normalize');
 const execFileAsync = promisify(execFile);
+const { extendedFallback } = require('./providers/extendedFallback');
 
 const PROVIDER_TIMEOUT_MS = 3000;
 const HOME_CACHE_TTL_MS = 15 * 60_000;
@@ -687,87 +688,8 @@ async function resolveAudioUrl(id, {
     const navidromeUrl = await tryNavidrome();
     if (navidromeUrl) return navidromeUrl;
 
-    async function tryYtDlp() {
-      const binary = process.env.YT_DLP_PATH || 'yt-dlp';
-      const searchQuery = `ytsearch5:${cleanTitle} ${cleanArtist} official audio`;
-      let entries;
-      try {
-        const { stdout } = await execFileAsync(binary, [
-          '--dump-json',
-          '--no-playlist',
-          '--flat-playlist',
-          searchQuery,
-        ], { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
-        const parseErrors = [];
-        entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
-          try {
-            return [JSON.parse(line)];
-          } catch (error) {
-            parseErrors.push(error);
-            return [];
-          }
-        });
-        if (parseErrors.length) {
-          recordFailure('ytdlp', 'YouTube search metadata', parseErrors[0]);
-        }
-      } catch (error) {
-        recordFailure('ytdlp', 'YouTube search', error);
-        return null;
-      }
-
-      const tracks = entries.map((entry) => {
-        const title = String(entry.title || '');
-        const channel = String(entry.channel || entry.uploader || '');
-        const titleNamesArtist = containsPhrase(title, cleanArtist);
-        const artist = artistsMatch(cleanArtist, channel)
-          ? channel
-          : titleNamesArtist ? cleanArtist : channel;
-        const videoId = String(entry.id || '');
-        const webpageUrl = entry.webpage_url
-          || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
-        return {
-          id: videoId,
-          title,
-          artist,
-          subtitle: channel,
-          webpageUrl,
-        };
-      });
-      const match = bestMatchingTrack(tracks, candidate, cleanTitle, cleanArtist);
-      if (!match?.webpageUrl) {
-        recordFailure(
-          'ytdlp',
-          'YouTube search',
-          `No matching original track found; resultCount=${entries.length}`,
-        );
-        return null;
-      }
-
-      try {
-        const { stdout } = await execFileAsync(binary, [
-          '-f',
-          'bestaudio',
-          '-g',
-          '--no-playlist',
-          match.webpageUrl,
-        ], { timeout: 15_000, maxBuffer: 1024 * 1024 });
-        const audioUrl = stdout.trim().split(/\r?\n/).find((url) => {
-          try {
-            return ['http:', 'https:'].includes(new URL(url).protocol);
-          } catch {
-            return false;
-          }
-        });
-        if (audioUrl) return upgradeHttpToHttps(audioUrl);
-        recordFailure('ytdlp', 'YouTube audio extraction', 'No direct audio URL returned');
-      } catch (error) {
-        recordFailure('ytdlp', 'YouTube audio extraction', error);
-      }
-      return null;
-    }
-
-    const youtubeUrl = await tryYtDlp();
-    if (youtubeUrl) return youtubeUrl;
+    const extendedResult = await extendedFallback(candidate, { onProviderFailure: recordFailure });
+    if (extendedResult) return extendedResult;
   }
 
   if (!candidate && parsed?.source !== 'ytmusic'

@@ -1,0 +1,307 @@
+'use strict';
+
+const jiosaavn = require('../jiosaavn');
+
+// Local copies of catalog utilities to avoid circular dependency
+function normalizeText(value) {
+  return String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function containsPhrase(text, phrase) {
+  const words = normalizeText(text).split(' ').filter(Boolean);
+  const phraseWords = normalizeText(phrase).split(' ').filter(Boolean);
+  return phraseWords.length > 0
+    && words.some((_, index) => phraseWords.every((word, offset) => words[index + offset] === word));
+}
+
+function primaryArtist(artist) {
+  return String(artist || '')
+    .split(/\s*(?:,|&| feat\.?| ft\.?| featuring )\s*/i)[0]
+    .trim();
+}
+
+function cleanTrackTitle(title) {
+  if (!title) return '';
+  let cleaned = String(title);
+  cleaned = cleaned.replace(/\[[^\]]*\]/g, '');
+  cleaned = cleaned.replace(/\([^)]*\)/g, '');
+  cleaned = cleaned.replace(/-\s*(?:Original\s+Motion\s+Picture\s+Soundtrack|Remaster|Live|Radio|Edit|Remix|Version|Audio|HD|Explicit)?\s*$/i, '');
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0) cleaned = cleaned.substring(0, colonIdx);
+  cleaned = cleaned.replace(/['"]/g, '');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
+function cleanAlbumTitle(album) {
+  if (!album) return '';
+  let cleaned = String(album);
+  cleaned = cleaned.replace(/\[[^\]]*\]/g, '');
+  cleaned = cleaned.replace(/\([^)]*\)/g, '');
+  cleaned = cleaned.replace(/-\s*(?:Original\s+Motion\s+Picture\s+Soundtrack|Remaster|Live|Radio|Edit|Remix|Version|Audio|HD|Explicit)?\s*$/i, '');
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0) cleaned = cleaned.substring(0, colonIdx);
+  cleaned = cleaned.replace(/['"]/g, '');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
+function isNonOriginalVersionStrict(item, requestedTitle, requestedArtist) {
+  const album = typeof item.album === 'string' ? item.album : item.album?.title;
+  const candidateText = [item.title, album, item.subtitle].filter(Boolean).join(' ');
+  const normalizedCandidate = normalizeText(candidateText);
+  const normalizedRequestedTitle = normalizeText(requestedTitle);
+  const normalizedRequestedArtist = normalizeText(requestedArtist);
+
+  for (const keyword of NON_ORIGINAL_VERSION_KEYWORDS) {
+    if (containsPhrase(normalizedCandidate, keyword) &&
+        !containsPhrase(normalizedRequestedTitle, keyword) &&
+        !containsPhrase(normalizedRequestedArtist, keyword)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function itemTitle(item) {
+  return String(item.title || item.name || item.trackName || '');
+}
+
+function itemArtist(item, kind) {
+  if (kind === 'artist') return itemTitle(item);
+  return primaryArtist(item.primaryArtist || item.artist || item.primaryArtists || item.artistName || '')
+    .replace(/\s+-\s+topic$/i, '');
+}
+
+function artistsMatch(expectedArtist, actualArtist) {
+  const expectedTokens = new Set(normalizeText(primaryArtist(expectedArtist))
+    .split(' ')
+    .filter((token) => token.length >= 2 && token !== 'the' && token !== 'and'));
+  const actualTokens = new Set(normalizeText(primaryArtist(actualArtist))
+    .split(' ')
+    .filter((token) => token.length >= 2 && token !== 'the' && token !== 'and'));
+  return expectedTokens.size > 0
+    && expectedTokens.size === actualTokens.size
+    && [...expectedTokens].every((token) => actualTokens.has(token));
+}
+
+const NON_ORIGINAL_VERSION_KEYWORDS = [
+  'karaoke',
+  'instrumental',
+  'cover',
+  'tribute',
+  'made famous by',
+  'in the style of',
+  'lofi',
+  'lo-fi',
+  '8d',
+  'slowed',
+  'reverb',
+  'ringtone',
+  'bgm',
+  'backing track',
+  'acapella',
+  'acoustic',
+  'remix',
+  'reprise',
+  'piano version',
+  'guitar version',
+  'live',
+  'unplugged',
+];
+
+function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, cleanAlbum) {
+  const expectedTitle = normalizeText(cleanTitle);
+  const expectedArtist = normalizeText(cleanArtist);
+  const expectedAlbum = normalizeText(cleanAlbum);
+  const requestedTitle = candidate.title;
+  const requestedArtist = candidate.artist;
+
+  if (!expectedTitle) return null;
+
+  const expectedWords = expectedTitle.split(' ').filter(Boolean);
+  const expectedTokens = new Set(expectedWords);
+  const knownArtist = expectedArtist && expectedArtist !== 'unknown artist';
+  const knownAlbum = expectedAlbum && expectedAlbum !== expectedTitle;
+
+  const ranked = tracks
+    .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .map((track) => {
+      const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
+      const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
+      const sharedTokens = [...expectedTokens].filter((token) => trackTokens.has(token)).length;
+      const titleSimilarity = sharedTokens / Math.max(expectedTokens.size, trackTokens.size, 1);
+      const exactTitle = trackTitle === expectedTitle;
+      const phraseMatch = trackTitle === expectedTitle
+        || trackTitle.startsWith(`${expectedTitle} `)
+        || trackTitle.endsWith(` ${expectedTitle}`)
+        || trackTitle.includes(` ${expectedTitle} `);
+      const trackArtist = itemArtist(track, 'song');
+      const artistMatch = artistsMatch(expectedArtist, trackArtist);
+      const trackAlbum = normalizeText(typeof track.album === 'string' ? track.album : track.album?.title || '');
+      const albumMatch = knownAlbum && trackAlbum && (
+        trackAlbum === expectedAlbum ||
+        trackAlbum.startsWith(`${expectedAlbum} `) ||
+        trackAlbum.endsWith(` ${expectedAlbum}`) ||
+        trackAlbum.includes(` ${expectedAlbum} `)
+      );
+      const hasTrackArtist = normalizeText(trackArtist) && normalizeText(trackArtist) !== 'unknown artist';
+      const contextMatch = Boolean(knownArtist && !hasTrackArtist
+        && containsPhrase([trackAlbum, track.subtitle].filter(Boolean).join(' '), expectedArtist));
+      const titleMatch = exactTitle
+        || (phraseMatch && expectedWords.length > 1)
+        || ((titleSimilarity >= 0.5 && artistMatch)
+          || (titleSimilarity >= 0.75 && expectedTokens.size > 2));
+      const verified = !knownArtist || artistMatch || contextMatch;
+      const durationDifference = candidate.duration && track.duration
+        ? Math.abs(Number(candidate.duration) - Number(track.duration))
+        : 0;
+      const score = (exactTitle ? 100 : phraseMatch ? 90 : titleSimilarity * 70)
+        + (artistMatch ? 40 : expectedArtist ? -20 : 0)
+        + (albumMatch ? 30 : 0)
+        + (durationDifference <= 20 ? 5 : durationDifference > 60 ? -5 : 0)
+        + Math.log10(Number(track.playCount) + 1);
+      return { track, score, titleMatch, verified };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  return ranked.find((entry) => entry.titleMatch && entry.verified)?.track || null;
+}
+
+async function tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum) {
+  if (!cleanAlbum || cleanAlbum === cleanTitle) return null;
+  const query = `${cleanTitle} ${cleanAlbum}`.trim();
+  if (!query) return null;
+
+  try {
+    const matches = await jiosaavn.search(query, 20);
+    const match = bestMatchingTrackExtended(matches, candidate, cleanTitle, cleanArtist, cleanAlbum);
+    if (match?.audioUrl) return match.audioUrl;
+  } catch (error) {
+    // Silently fail - let the caller handle logging
+  }
+  return null;
+}
+
+async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate) {
+  const searchQuery = `ytsearch5:${cleanTitle} ${cleanArtist} official audio`.trim();
+  let entries;
+
+  try {
+    const { execFile } = require('node:child_process');
+    const { promisify } = require('node:util');
+    const execFileAsync = promisify(execFile);
+    const binary = process.env.YT_DLP_PATH || 'yt-dlp';
+
+    const { stdout } = await execFileAsync(binary, [
+      '--dump-json',
+      '--no-playlist',
+      '--flat-playlist',
+      searchQuery,
+    ], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 });
+
+    entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+  } catch (error) {
+    return null;
+  }
+
+  if (!entries?.length) return null;
+
+  const tracks = entries.map((entry) => {
+    const title = String(entry.title || '');
+    const channel = String(entry.channel || entry.uploader || '');
+    const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+    const artist = artistsMatch(cleanArtist, channel)
+      ? channel
+      : titleNamesArtist ? cleanArtist : channel;
+    const videoId = String(entry.id || '');
+    const webpageUrl = entry.webpage_url
+      || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
+    return {
+      id: videoId,
+      title,
+      artist,
+      subtitle: channel,
+      webpageUrl,
+    };
+  });
+
+  const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
+  if (!match?.id) return null;
+
+  return { type: 'youtube', videoId: match.id };
+}
+
+async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  if (!apiKey) return null;
+
+  const query = `${cleanTitle} ${cleanArtist} official audio`.trim();
+  const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=5&q=${encodeURIComponent(query)}&key=${apiKey}`;
+
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return null;
+    const payload = await response.json();
+    const items = payload.items || [];
+
+    const tracks = items.map((item) => {
+      const snippet = item.snippet || {};
+      const videoId = item.id?.videoId || '';
+      const title = snippet.title || '';
+      const channel = snippet.channelTitle || '';
+      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+      const artist = artistsMatch(cleanArtist, channel)
+        ? channel
+        : titleNamesArtist ? cleanArtist : channel;
+      return {
+        id: videoId,
+        title,
+        artist,
+        subtitle: channel,
+        webpageUrl: videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '',
+      };
+    });
+
+    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
+    if (!match?.id) return null;
+
+    return { type: 'youtube', videoId: match.id };
+  } catch (error) {
+    return null;
+  }
+}
+
+async function extendedFallback(candidate, { onProviderFailure = () => {} } = {}) {
+  if (!candidate) return null;
+
+  const cleanTitle = cleanTrackTitle(candidate.title);
+  const cleanArtist = primaryArtist(candidate.artist || '');
+  const cleanAlbum = cleanAlbumTitle(candidate.album);
+
+  // Stage A: Regional album/movie retry on JioSaavn
+  const albumRetryUrl = await tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum);
+  if (albumRetryUrl) return albumRetryUrl;
+
+  // Stage B: YouTube videoId lookup (no audio extraction)
+  // Try YouTube Data API first if key is available, otherwise yt-dlp
+  const youtubeResult = await tryYouTubeDataApi(cleanTitle, cleanArtist, candidate)
+    || await tryYouTubeVideoId(cleanTitle, cleanArtist, candidate);
+
+  if (youtubeResult) return youtubeResult;
+
+  return null;
+}
+
+module.exports = { extendedFallback };

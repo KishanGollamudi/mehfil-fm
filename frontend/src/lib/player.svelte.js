@@ -1,3 +1,5 @@
+import { youtubePlayer } from './youtubePlayer.js';
+
 class AudioPlayer {
   queue = $state([]);
   currentIndex = $state(-1);
@@ -33,6 +35,8 @@ class AudioPlayer {
   queueExtensionId = 0;
   playedTrackIds = new Set();
   getRecommendations = null;
+  _usingYouTube = $state(false);
+  _youtubePollTimer = null;
 
   initAudioChain(audioEl) {
     if (!audioEl || this.initialized) return;
@@ -87,9 +91,13 @@ class AudioPlayer {
     this.initialized = true;
   }
 
-  onEnded = () => this.next();
+  onEnded = () => {
+    if (this._usingYouTube) return;
+    this.next();
+  };
 
   onTimeUpdate = () => {
+    if (this._usingYouTube) return;
     if (!this.audioEl) return;
     const t = this.audioEl.currentTime;
     this.currentTime = Number.isFinite(t) && t >= 0 ? t : 0;
@@ -140,13 +148,88 @@ class AudioPlayer {
     }
 
     this.currentIndex = index;
-    this.playedTrackIds.add(this.queue[index].videoId);
+    const track = this.queue[index];
+    this.playedTrackIds.add(track.videoId);
     this.currentTime = 0;
-    this.duration = Number.isFinite(this.queue[index].duration)
-      ? this.queue[index].duration
+    this.duration = Number.isFinite(track.duration)
+      ? track.duration
       : 0;
     this.errorMessage = '';
-    this.audioEl.src = `/stream?id=${encodeURIComponent(this.queue[index].videoId)}`;
+
+    // Check if we already know this is a YouTube fallback
+    if (track.__youtubeFallback) {
+      this._usingYouTube = true;
+      this._startYouTubePoll();
+      youtubePlayer.loadVideo(track.videoId);
+      youtubePlayer.setVolume(this.volume);
+      window.youtubePlayerCallbacks.onReady = () => {
+        youtubePlayer.play();
+        this.isPlaying = true;
+      };
+      window.youtubePlayerCallbacks.onEnded = () => {
+        this._stopYouTubePoll();
+        this.next();
+      };
+      window.youtubePlayerCallbacks.onPause = () => {
+        this.isPlaying = false;
+      };
+      queueMicrotask(() => { this._skipping = false; });
+      return;
+    }
+
+    // Fetch stream info to detect YouTube fallback
+    let streamResponse;
+    try {
+      const response = await fetch(`/stream?id=${encodeURIComponent(track.videoId)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        redirect: 'manual', // Don't follow redirects automatically
+      });
+
+      if (response.status === 200) {
+        const data = await response.json();
+        if (data.type === 'youtube' && data.videoId) {
+          // Mark track as YouTube fallback for future plays
+          track.__youtubeFallback = true;
+          this._usingYouTube = true;
+          this._startYouTubePoll();
+          youtubePlayer.loadVideo(data.videoId);
+          youtubePlayer.setVolume(this.volume);
+          window.youtubePlayerCallbacks.onReady = () => {
+            youtubePlayer.play();
+            this.isPlaying = true;
+          };
+          window.youtubePlayerCallbacks.onEnded = () => {
+            this._stopYouTubePoll();
+            this.next();
+          };
+          window.youtubePlayerCallbacks.onPause = () => {
+            this.isPlaying = false;
+          };
+          queueMicrotask(() => { this._skipping = false; });
+          return;
+        }
+      } else if (response.status === 302) {
+        // Standard redirect - get the audio URL
+        const audioUrl = response.headers.get('Location');
+        if (audioUrl) {
+          streamResponse = audioUrl;
+        }
+      }
+    } catch (error) {
+      // If fetch fails, fall back to direct audio element approach
+      console.warn('Stream pre-fetch failed, falling back to direct playback:', error);
+    }
+
+    // Standard audio playback
+    this._usingYouTube = false;
+    this._stopYouTubePoll();
+
+    if (streamResponse) {
+      this.audioEl.src = streamResponse;
+    } else {
+      this.audioEl.src = `/stream?id=${encodeURIComponent(track.videoId)}`;
+    }
 
     try {
       if (this.audioContext?.state === 'suspended') await this.audioContext.resume();
@@ -154,7 +237,7 @@ class AudioPlayer {
     } catch (error) {
       this.isPlaying = false;
       this.errorMessage = error?.name === 'NotAllowedError'
-        ? 'Press play to allow audio playback.'
+        ? 'Press to allow audio playback.'
         : 'Unable to start playback.';
     } finally {
       queueMicrotask(() => { this._skipping = false; });
@@ -177,6 +260,16 @@ class AudioPlayer {
   }
 
   togglePlay() {
+    if (this._usingYouTube) {
+      if (youtubePlayer.isPlaying()) {
+        youtubePlayer.pause();
+        this.isPlaying = false;
+      } else {
+        youtubePlayer.play();
+        this.isPlaying = true;
+      }
+      return;
+    }
     if (!this.audioEl) return;
     if (this.audioEl.paused) {
       if (this.currentIndex < 0 && this.queue.length) {
@@ -193,6 +286,10 @@ class AudioPlayer {
 
   next() {
     if (!this.queue.length) return;
+    if (this._usingYouTube) {
+      youtubePlayer.destroy();
+      this._usingYouTube = false;
+    }
     const nextIndex = this.currentIndex + 1;
     if (nextIndex < this.queue.length) void this.playTrack(nextIndex);
     else void this.extendQueue();
@@ -202,6 +299,10 @@ class AudioPlayer {
     if (!this.queue.length) {
       this.skip();
       return;
+    }
+    if (this._usingYouTube) {
+      youtubePlayer.destroy();
+      this._usingYouTube = false;
     }
     const nextIndex = this.currentIndex + 1;
     if (nextIndex < this.queue.length) void this.playTrack(nextIndex);
@@ -254,6 +355,10 @@ class AudioPlayer {
 
   prev() {
     if (!this.queue.length) return;
+    if (this._usingYouTube) {
+      youtubePlayer.destroy();
+      this._usingYouTube = false;
+    }
     if (this.currentTime > 3) {
       this.seek(0);
       return;
@@ -262,9 +367,18 @@ class AudioPlayer {
   }
 
   seek(time) {
-    if (!this.audioEl) return;
     const numeric = Number(time);
     if (!Number.isFinite(numeric)) return;
+
+    if (this._usingYouTube) {
+      const dur = youtubePlayer.getDuration() || numeric;
+      const target = Math.max(0, Math.min(numeric, dur));
+      youtubePlayer.seek(target);
+      this.currentTime = target;
+      return;
+    }
+
+    if (!this.audioEl) return;
     const dur = this.effectiveDuration || numeric;
     const target = Math.max(0, Math.min(numeric, dur));
     try {
@@ -277,6 +391,9 @@ class AudioPlayer {
 
   setVolume(value) {
     this.volume = Math.max(0, Math.min(1, Number(value) || 0));
+    if (this._usingYouTube) {
+      youtubePlayer.setVolume(this.volume);
+    }
     this.updateGain();
   }
 
@@ -309,10 +426,34 @@ class AudioPlayer {
     }
   }
 
+  _startYouTubePoll() {
+    if (this._youtubePollTimer) return;
+    this._youtubePollTimer = setInterval(() => {
+      if (!this._usingYouTube || !youtubePlayer.isActive()) {
+        this._stopYouTubePoll();
+        return;
+      }
+      this.currentTime = youtubePlayer.getCurrentTime();
+      const dur = youtubePlayer.getDuration();
+      if (dur > 0) this.duration = dur;
+    }, 500);
+  }
+
+  _stopYouTubePoll() {
+    if (this._youtubePollTimer) {
+      clearInterval(this._youtubePollTimer);
+      this._youtubePollTimer = null;
+    }
+  }
+
   skip() {
     if (this.skipTimer) {
       clearTimeout(this.skipTimer);
       this.skipTimer = null;
+    }
+    if (this._usingYouTube) {
+      youtubePlayer.destroy();
+      this._usingYouTube = false;
     }
     if (!this.audioEl) return;
     this._skipping = true;

@@ -155,6 +155,18 @@ class AudioPlayer {
       this.skipTimer = null;
     }
 
+    // Stop whichever player is currently active before switching
+    this._stopYouTubePoll();
+    if (this._usingYouTube) {
+      youtubePlayer.destroy();
+      this._usingYouTube = false;
+    }
+    if (this.audioEl) {
+      this.audioEl.pause();
+      this.audioEl.removeAttribute("src");
+      this.audioEl.load();
+    }
+
     this.currentIndex = index;
     const track = this.queue[index];
     this.playedTrackIds.add(track.videoId);

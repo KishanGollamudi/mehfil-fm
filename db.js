@@ -124,4 +124,6 @@ function setCachedStream(cacheKey, type, value, ttlMs) {
   `).run(cacheKey, type, value, now, expiresAt);
 }
 
-module.exports = { db, getCachedStream, setCachedStream };
+db.getCachedStream = getCachedStream;
+db.setCachedStream = setCachedStream;
+module.exports = db;

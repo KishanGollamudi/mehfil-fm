@@ -51,7 +51,64 @@ function cleanAlbumTitle(album) {
   return cleaned;
 }
 
-function isNonOriginalVersionStrict(item, requestedTitle, requestedArtist) {
+// STRICT blocklist for JioSaavn (covers/mashups/remixes etc.)
+const JIOSAAVN_NON_ORIGINAL_KEYWORDS = [
+  'karaoke',
+  'mashup',
+  'remix',
+  'mix',
+  'dj',
+  'bootleg',
+  'flip',
+  'tribute',
+  'cover',
+  'instrumental',
+  'backing',
+  'in the style',
+  'made famous',
+  'originally performed',
+  'soundalike',
+  'piano version',
+  'acoustic version',
+  'reprise',
+  'slowed',
+  'reverb',
+  'lofi',
+  'lo-fi',
+  '8d',
+  'nightcore',
+  'sped up',
+  'spedup',
+  'ringtone',
+  'bgm',
+  'acapella',
+  'acoustic',
+  'live',
+  'unplugged',
+];
+
+// PRACTICAL blocklist for YouTube (only clearly non-original)
+const YOUTUBE_NON_ORIGINAL_KEYWORDS = [
+  'karaoke',
+  'cover',
+  'tribute',
+  'instrumental',
+  'backing track',
+  'soundalike',
+  'in the style',
+  'made famous',
+  'nightcore',
+  '8d',
+  'slowed',
+  'reverb',
+  'ringtone',
+  'mashup',
+  'reaction',
+  'lesson',
+  'tutorial',
+];
+
+function isNonOriginalVersionJioSaavn(item, requestedTitle, requestedArtist) {
   const album = typeof item.album === 'string' ? item.album : item.album?.title;
   const artist = itemArtist(item, 'song');
   const candidateText = [item.title, album, item.subtitle, artist].filter(Boolean).join(' ');
@@ -59,10 +116,25 @@ function isNonOriginalVersionStrict(item, requestedTitle, requestedArtist) {
   const normalizedRequestedTitle = normalizeText(requestedTitle);
   const normalizedRequestedArtist = normalizeText(requestedArtist);
 
-  for (const keyword of NON_ORIGINAL_VERSION_KEYWORDS) {
+  for (const keyword of JIOSAAVN_NON_ORIGINAL_KEYWORDS) {
     if (containsPhrase(normalizedCandidate, keyword) &&
         !containsPhrase(normalizedRequestedTitle, keyword) &&
         !containsPhrase(normalizedRequestedArtist, keyword)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNonOriginalVersionYouTube(item, requestedTitle, requestedArtist) {
+  const candidateText = String(item.title || item.name || '').toLowerCase();
+  const normalizedRequestedTitle = normalizeText(requestedTitle).toLowerCase();
+  const normalizedRequestedArtist = normalizeText(requestedArtist).toLowerCase();
+
+  for (const keyword of YOUTUBE_NON_ORIGINAL_KEYWORDS) {
+    if (candidateText.includes(keyword.toLowerCase()) &&
+        !normalizedRequestedTitle.includes(keyword.toLowerCase()) &&
+        !normalizedRequestedArtist.includes(keyword.toLowerCase())) {
       return true;
     }
   }
@@ -106,41 +178,6 @@ function durationWithinLimit(candidateDuration, trackDuration, limitSeconds) {
   return Math.abs(Number(candidateDuration) - Number(trackDuration)) <= limitSeconds;
 }
 
-const NON_ORIGINAL_VERSION_KEYWORDS = [
-  'karaoke',
-  'mashup',
-  'remix',
-  'mix',
-  'dj',
-  'bootleg',
-  'flip',
-  'tribute',
-  'cover',
-  'instrumental',
-  'backing',
-  'in the style',
-  'made famous',
-  'originally performed',
-  'soundalike',
-  'piano version',
-  'acoustic version',
-  'reprise',
-  'slowed',
-  'reverb',
-  'lofi',
-  'lo-fi',
-  '8d',
-  'nightcore',
-  'sped up',
-  'spedup',
-  'ringtone',
-  'bgm',
-  'acapella',
-  'acoustic',
-  'live',
-  'unplugged',
-];
-
 function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, cleanAlbum) {
   const expectedTitle = normalizeText(cleanTitle);
   const expectedArtist = normalizeText(cleanArtist);
@@ -157,7 +194,7 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
   const knownAlbum = expectedAlbum && expectedAlbum !== expectedTitle;
 
   const ranked = tracks
-    .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .filter((track) => !isNonOriginalVersionJioSaavn(track, requestedTitle, requestedArtist))
     .filter((track) => durationWithinLimit(candidateDuration, track.duration, 15))
     .map((track) => {
       const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
@@ -210,7 +247,7 @@ function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtis
   if (!expectedTitle) return null;
 
   const ranked = tracks
-    .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .filter((track) => !isNonOriginalVersionJioSaavn(track, requestedTitle, requestedArtist))
     .filter((track) => durationWithinLimit(candidateDuration, track.duration, 10))
     .map((track) => {
       const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
@@ -242,6 +279,58 @@ function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtis
   return null;
 }
 
+function bestMatchingTrackYouTube(tracks, candidate, cleanTitle, cleanArtist) {
+  const expectedTitle = normalizeText(cleanTitle);
+  const expectedArtist = normalizeText(cleanArtist);
+  const requestedTitle = candidate.title;
+  const requestedArtist = candidate.artist;
+
+  if (!expectedTitle) return null;
+
+  const expectedWords = expectedTitle.split(' ').filter(Boolean);
+  const expectedTokens = new Set(expectedWords);
+  const knownArtist = expectedArtist && expectedArtist !== 'unknown artist';
+
+  // Log top 3 raw candidates for debugging
+  const topTitles = tracks.slice(0, 3).map((t) => itemTitle(t));
+
+  const ranked = tracks
+    .filter((track) => !isNonOriginalVersionYouTube(track, requestedTitle, requestedArtist))
+    .map((track) => {
+      const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
+      const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
+      const sharedTokens = [...expectedTokens].filter((token) => trackTokens.has(token)).length;
+      const titleSimilarity = sharedTokens / Math.max(expectedTokens.size, trackTokens.size, 1);
+      const exactTitle = trackTitle === expectedTitle;
+      const phraseMatch = trackTitle === expectedTitle
+        || trackTitle.startsWith(`${expectedTitle} `)
+        || trackTitle.endsWith(` ${expectedTitle}`)
+        || trackTitle.includes(` ${expectedTitle} `);
+      const trackArtist = itemArtist(track, 'song');
+      const artistMatch = artistsMatch(expectedArtist, trackArtist);
+      const artistPartial = artistsPartialMatch(cleanArtist, trackArtist);
+      const hasTrackArtist = normalizeText(trackArtist) && normalizeText(trackArtist) !== 'unknown artist';
+      const contextMatch = Boolean(knownArtist && !hasTrackArtist
+        && containsPhrase([track.album, track.subtitle].filter(Boolean).join(' '), expectedArtist));
+
+      // More flexible matching for YouTube - don't require exact artist
+      const titleMatch = exactTitle
+        || (phraseMatch && expectedWords.length > 1)
+        || (titleSimilarity >= 0.6);
+
+      // Verified if: exact/phrase title match, OR good similarity + some artist signal
+      const verified = exactTitle || phraseMatch || (titleSimilarity >= 0.6 && (artistMatch || artistPartial || contextMatch));
+
+      const score = (exactTitle ? 100 : phraseMatch ? 90 : titleSimilarity * 70)
+        + (artistMatch ? 30 : artistPartial ? 15 : expectedArtist ? -10 : 0)
+        + (verified ? 10 : 0);
+      return { track, score, titleMatch, verified, titleSimilarity, topTitles };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  return ranked.find((entry) => entry.titleMatch && entry.verified)?.track || null;
+}
+
 async function tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum, onProviderFailure) {
   if (!cleanAlbum || cleanAlbum === cleanTitle) return null;
   const query = `${cleanTitle} ${cleanAlbum}`.trim();
@@ -271,19 +360,150 @@ async function tryJioSaavnTitleOnlyRetry(candidate, cleanTitle, cleanArtist, onP
   return null;
 }
 
+async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate, onProviderFailure) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  if (!apiKey) return null;
+
+  const query = `${cleanTitle} ${cleanArtist} official audio`.trim();
+  const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10&q=${encodeURIComponent(query)}&key=${apiKey}`;
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeout);
+
+    if (!response.ok) {
+      onProviderFailure('youtube-api', 'YouTube Data API search', `HTTP ${response.status}`);
+      return null;
+    }
+    const payload = await response.json();
+    const items = payload.items || [];
+
+    if (!items.length) {
+      onProviderFailure('youtube-api', 'YouTube Data API search', 'No items returned');
+      return null;
+    }
+
+    const tracks = items.map((item) => {
+      const snippet = item.snippet || {};
+      const videoId = item.id?.videoId || '';
+      const title = snippet.title || '';
+      const channel = snippet.channelTitle || '';
+      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+      const artist = artistsMatch(cleanArtist, channel)
+        ? channel
+        : titleNamesArtist ? cleanArtist : channel;
+      return {
+        id: videoId,
+        title,
+        artist,
+        subtitle: channel,
+        webpageUrl: videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '',
+      };
+    });
+
+    const match = bestMatchingTrackYouTube(tracks, candidate, cleanTitle, cleanArtist);
+    if (!match?.id) {
+      const topTitles = tracks.slice(0, 3).map((t) => t.title);
+      onProviderFailure('youtube-api', 'YouTube Data API search', `No matching original track after filtering; topTitles=${JSON.stringify(topTitles)}`);
+      return null;
+    }
+
+    return { type: 'youtube', videoId: match.id };
+  } catch (error) {
+    onProviderFailure('youtube-api', 'YouTube Data API search', error);
+    return null;
+  }
+}
+
+async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate, onProviderFailure) {
+  const searchQuery = `ytsearch10:${cleanTitle} ${cleanArtist} official audio`.trim();
+
+  try {
+    const { execFile } = require('node:child_process');
+    const { promisify } = require('node:util');
+    const execFileAsync = promisify(execFile);
+    const binary = process.env.YT_DLP_PATH || 'yt-dlp';
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+
+    const { stdout, stderr } = await execFileAsync(binary, [
+      '--dump-json',
+      '--no-playlist',
+      '--flat-playlist',
+      searchQuery,
+    ], { timeout: 4000, maxBuffer: 4 * 1024 * 1024, signal: controller.signal });
+
+    clearTimeout(timeout);
+
+    if (stderr && stderr.trim()) {
+      onProviderFailure('ytdlp-search', 'YouTube videoId lookup', `stderr: ${stderr.trim().slice(0, 500)}`);
+    }
+
+    const entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+
+    if (!entries?.length) {
+      onProviderFailure('ytdlp-search', 'YouTube videoId lookup', 'No entries returned');
+      return null;
+    }
+
+    const tracks = entries.map((entry) => {
+      const title = String(entry.title || '');
+      const channel = String(entry.channel || entry.uploader || '');
+      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+      const artist = artistsMatch(cleanArtist, channel)
+        ? channel
+        : titleNamesArtist ? cleanArtist : channel;
+      const videoId = String(entry.id || '');
+      const webpageUrl = entry.webpage_url
+        || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
+      return {
+        id: videoId,
+        title,
+        artist,
+        subtitle: channel,
+        webpageUrl,
+      };
+    });
+
+    const match = bestMatchingTrackYouTube(tracks, candidate, cleanTitle, cleanArtist);
+    if (!match?.id) {
+      const topTitles = tracks.slice(0, 3).map((t) => t.title);
+      onProviderFailure('ytdlp-search', 'YouTube videoId lookup', `No matching original track after filtering; topTitles=${JSON.stringify(topTitles)}`);
+      return null;
+    }
+
+    return { type: 'youtube', videoId: match.id };
+  } catch (error) {
+    onProviderFailure('ytdlp-search', 'YouTube videoId lookup', error);
+    return null;
+  }
+}
+
 async function tryYouTubeHtmlScrape(cleanTitle, cleanArtist, candidate, onProviderFailure) {
   const query = `${cleanTitle} ${cleanArtist} official audio`.trim();
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
 
   try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
     const response = await fetch(url, {
-      signal: AbortSignal.timeout(10000),
+      signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       },
     });
+    clearTimeout(timeout);
 
     if (!response.ok) {
       onProviderFailure('youtube-html', 'YouTube HTML search', `HTTP ${response.status}`);
@@ -324,7 +544,7 @@ async function tryYouTubeHtmlScrape(cleanTitle, cleanArtist, candidate, onProvid
     const videoItems = itemSection.itemSectionRenderer.contents
       .filter((c) => c.videoRenderer)
       .map((c) => c.videoRenderer)
-      .slice(0, 5);
+      .slice(0, 10);
 
     if (!videoItems.length) {
       onProviderFailure('youtube-html', 'YouTube HTML search', 'No video results found');
@@ -348,118 +568,16 @@ async function tryYouTubeHtmlScrape(cleanTitle, cleanArtist, candidate, onProvid
       };
     });
 
-    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
+    const match = bestMatchingTrackYouTube(tracks, candidate, cleanTitle, cleanArtist);
     if (!match?.id) {
-      onProviderFailure('youtube-html', 'YouTube HTML search', 'No matching original track after filtering');
+      const topTitles = tracks.slice(0, 3).map((t) => t.title);
+      onProviderFailure('youtube-html', 'YouTube HTML search', `No matching original track after filtering; topTitles=${JSON.stringify(topTitles)}`);
       return null;
     }
 
     return { type: 'youtube', videoId: match.id };
   } catch (error) {
     onProviderFailure('youtube-html', 'YouTube HTML search', error);
-    return null;
-  }
-}
-
-async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate, onProviderFailure) {
-  const searchQuery = `ytsearch5:${cleanTitle} ${cleanArtist} official audio`.trim();
-
-  try {
-    const { execFile } = require('node:child_process');
-    const { promisify } = require('node:util');
-    const execFileAsync = promisify(execFile);
-    const binary = process.env.YT_DLP_PATH || 'yt-dlp';
-
-    const { stdout, stderr } = await execFileAsync(binary, [
-      '--dump-json',
-      '--no-playlist',
-      '--flat-playlist',
-      searchQuery,
-    ], { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
-
-    if (stderr && stderr.trim()) {
-      onProviderFailure('ytdlp-search', 'YouTube videoId lookup', `stderr: ${stderr.trim().slice(0, 500)}`);
-    }
-
-    const entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return [];
-      }
-    });
-
-    if (!entries?.length) return null;
-
-    const tracks = entries.map((entry) => {
-      const title = String(entry.title || '');
-      const channel = String(entry.channel || entry.uploader || '');
-      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
-      const artist = artistsMatch(cleanArtist, channel)
-        ? channel
-        : titleNamesArtist ? cleanArtist : channel;
-      const videoId = String(entry.id || '');
-      const webpageUrl = entry.webpage_url
-        || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
-      return {
-        id: videoId,
-        title,
-        artist,
-        subtitle: channel,
-        webpageUrl,
-      };
-    });
-
-    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
-    if (!match?.id) return null;
-
-    return { type: 'youtube', videoId: match.id };
-  } catch (error) {
-    onProviderFailure('ytdlp-search', 'YouTube videoId lookup', error);
-    return null;
-  }
-}
-
-async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate, onProviderFailure) {
-  const apiKey = process.env.YOUTUBE_API_KEY;
-  if (!apiKey) return null;
-
-  const query = `${cleanTitle} ${cleanArtist} official audio`.trim();
-  const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=5&q=${encodeURIComponent(query)}&key=${apiKey}`;
-
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    if (!response.ok) {
-      onProviderFailure('youtube-api', 'YouTube Data API search', `HTTP ${response.status}`);
-      return null;
-    }
-    const payload = await response.json();
-    const items = payload.items || [];
-
-    const tracks = items.map((item) => {
-      const snippet = item.snippet || {};
-      const videoId = item.id?.videoId || '';
-      const title = snippet.title || '';
-      const channel = snippet.channelTitle || '';
-      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
-      const artist = artistsMatch(cleanArtist, channel)
-        ? channel
-        : titleNamesArtist ? cleanArtist : channel;
-      return {
-        id: videoId,
-        title,
-        artist,
-        subtitle: channel,
-        webpageUrl: videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '',
-      };
-    });
-
-    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
-    if (!match?.id) return null;
-
-    return { type: 'youtube', videoId: match.id };
-  } catch (error) {
-    onProviderFailure('youtube-api', 'YouTube Data API search', error);
     return null;
   }
 }

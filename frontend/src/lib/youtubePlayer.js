@@ -26,7 +26,7 @@ function loadIframeApi() {
     const existingScript = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
     if (!existingScript) {
       const script = document.createElement('script');
-      script.src = 'https://www.youtube.com/iframe_api'\;
+      script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
       script.onerror = () => {
         iframeApiPromise = null;

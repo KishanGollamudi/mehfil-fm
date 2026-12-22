@@ -235,7 +235,21 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
     })
     .sort((a, b) => b.score - a.score);
 
-  return ranked.find((entry) => entry.titleMatch && entry.verified)?.track || null;
+  const strictMatch = ranked.find((entry) => entry.titleMatch && entry.verified)?.track;
+  if (strictMatch) return strictMatch;
+
+  // Soft fallback: avoid 502s when the only valid YouTube result contains a keyword like "mix"
+  const fallback = tracks
+    .map((track) => {
+      const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
+      const trackArtist = itemArtist(track, "song");
+      const titleHit = trackTitle.includes(expectedTitle) || expectedWords.every((w) => trackTitle.includes(w));
+      const artistHit = !knownArtist || artistsMatch(expectedArtist, trackArtist) || artistsPartialMatch(cleanArtist, trackArtist) || containsPhrase(normalizeText(itemTitle(track)), expectedArtist);
+      return { track, titleHit, artistHit };
+    })
+    .find((entry) => entry.titleHit && entry.artistHit);
+
+  return fallback?.track || null;
 }
 
 function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtist) {

@@ -173,6 +173,7 @@ class AudioPlayer {
       window.youtubePlayerCallbacks.onReady = () => {
         youtubePlayer.play();
         this.isPlaying = true;
+        this._startYouTubePoll();
       };
       window.youtubePlayerCallbacks.onEnded = () => {
         this._stopYouTubePoll();
@@ -206,7 +207,8 @@ class AudioPlayer {
           youtubePlayer.setVolume(this.volume);
           window.youtubePlayerCallbacks.onReady = () => {
             youtubePlayer.play();
-            this.isPlaying = true;
+        this.isPlaying = true;
+        this._startYouTubePoll();
             this.maybePrefetchNextTrack();
           };
           window.youtubePlayerCallbacks.onEnded = () => {
@@ -283,6 +285,7 @@ class AudioPlayer {
       } else {
         youtubePlayer.play();
         this.isPlaying = true;
+        this._startYouTubePoll();
       }
       return;
     }
@@ -445,10 +448,8 @@ class AudioPlayer {
   _startYouTubePoll() {
     if (this._youtubePollTimer) return;
     this._youtubePollTimer = setInterval(() => {
-      if (!this._usingYouTube || !youtubePlayer.isActive()) {
-        this._stopYouTubePoll();
-        return;
-      }
+      if (!this._usingYouTube) { this._stopYouTubePoll(); return; }
+      if (!youtubePlayer.isActive()) return;
       this.currentTime = youtubePlayer.getCurrentTime();
       const dur = youtubePlayer.getDuration();
       if (dur > 0) this.duration = dur;

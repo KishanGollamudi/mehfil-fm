@@ -53,7 +53,8 @@ function cleanAlbumTitle(album) {
 
 function isNonOriginalVersionStrict(item, requestedTitle, requestedArtist) {
   const album = typeof item.album === 'string' ? item.album : item.album?.title;
-  const candidateText = [item.title, album, item.subtitle].filter(Boolean).join(' ');
+  const artist = itemArtist(item, 'song');
+  const candidateText = [item.title, album, item.subtitle, artist].filter(Boolean).join(' ');
   const normalizedCandidate = normalizeText(candidateText);
   const normalizedRequestedTitle = normalizeText(requestedTitle);
   const normalizedRequestedArtist = normalizeText(requestedArtist);
@@ -90,27 +91,52 @@ function artistsMatch(expectedArtist, actualArtist) {
     && [...expectedTokens].every((token) => actualTokens.has(token));
 }
 
+function artistsPartialMatch(expectedArtist, actualArtist) {
+  const expected = normalizeText(primaryArtist(expectedArtist));
+  const actual = normalizeText(primaryArtist(actualArtist));
+  if (!expected || !actual || actual === 'unknown artist') return false;
+  const expectedWords = expected.split(' ').filter(Boolean);
+  const actualWords = actual.split(' ').filter(Boolean);
+  // Check if any significant word from expected appears in actual
+  return expectedWords.some((word) => word.length >= 3 && actualWords.includes(word));
+}
+
+function durationWithinLimit(candidateDuration, trackDuration, limitSeconds) {
+  if (!candidateDuration || !trackDuration) return false;
+  return Math.abs(Number(candidateDuration) - Number(trackDuration)) <= limitSeconds;
+}
+
 const NON_ORIGINAL_VERSION_KEYWORDS = [
   'karaoke',
-  'instrumental',
-  'cover',
+  'mashup',
+  'remix',
+  'mix',
+  'dj',
+  'bootleg',
+  'flip',
   'tribute',
-  'made famous by',
-  'in the style of',
+  'cover',
+  'instrumental',
+  'backing',
+  'in the style',
+  'made famous',
+  'originally performed',
+  'soundalike',
+  'piano version',
+  'acoustic version',
+  'reprise',
+  'slowed',
+  'reverb',
   'lofi',
   'lo-fi',
   '8d',
-  'slowed',
-  'reverb',
+  'nightcore',
+  'sped up',
+  'spedup',
   'ringtone',
   'bgm',
-  'backing track',
   'acapella',
   'acoustic',
-  'remix',
-  'reprise',
-  'piano version',
-  'guitar version',
   'live',
   'unplugged',
 ];
@@ -121,6 +147,7 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
   const expectedAlbum = normalizeText(cleanAlbum);
   const requestedTitle = candidate.title;
   const requestedArtist = candidate.artist;
+  const candidateDuration = candidate.duration;
 
   if (!expectedTitle) return null;
 
@@ -131,6 +158,7 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
 
   const ranked = tracks
     .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .filter((track) => durationWithinLimit(candidateDuration, track.duration, 15))
     .map((track) => {
       const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
       const trackTokens = new Set(trackTitle.split(' ').filter(Boolean));
@@ -158,8 +186,8 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
         || ((titleSimilarity >= 0.5 && artistMatch)
           || (titleSimilarity >= 0.75 && expectedTokens.size > 2));
       const verified = !knownArtist || artistMatch || contextMatch;
-      const durationDifference = candidate.duration && track.duration
-        ? Math.abs(Number(candidate.duration) - Number(track.duration))
+      const durationDifference = candidateDuration && track.duration
+        ? Math.abs(Number(candidateDuration) - Number(track.duration))
         : 0;
       const score = (exactTitle ? 100 : phraseMatch ? 90 : titleSimilarity * 70)
         + (artistMatch ? 40 : expectedArtist ? -20 : 0)
@@ -177,11 +205,13 @@ function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtis
   const expectedTitle = normalizeText(cleanTitle);
   const requestedTitle = candidate.title;
   const requestedArtist = candidate.artist;
+  const candidateDuration = candidate.duration;
 
   if (!expectedTitle) return null;
 
   const ranked = tracks
     .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .filter((track) => durationWithinLimit(candidateDuration, track.duration, 10))
     .map((track) => {
       const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
       const exactTitle = trackTitle === expectedTitle;
@@ -190,14 +220,24 @@ function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtis
         || trackTitle.endsWith(` ${expectedTitle}`)
         || trackTitle.includes(` ${expectedTitle} `);
       const titleSimilarity = exactTitle ? 1.0 : phraseMatch ? 0.95 : 0;
-      return { track, titleSimilarity, exactTitle, phraseMatch };
+      const trackArtist = itemArtist(track, 'song');
+      const artistPartial = artistsPartialMatch(cleanArtist, trackArtist);
+      const durationOk = durationWithinLimit(candidateDuration, track.duration, 10);
+      return { track, titleSimilarity, exactTitle, phraseMatch, artistPartial, durationOk };
     })
     .sort((a, b) => b.titleSimilarity - a.titleSimilarity);
 
-  // Accept if exact title match OR substring match with >= 0.85 similarity
-  const best = ranked[0];
-  if (best && (best.exactTitle || best.phraseMatch || best.titleSimilarity >= 0.85)) {
-    return best.track;
+  // Stage A2 strict rules (universal, no hardcoded track logic):
+  // - Exact title match AND (artist partial match OR duration within 10s)
+  // - Phrase match AND artist partial match AND duration within 10s
+  // If neither condition met, reject so it falls through to YouTube
+  for (const entry of ranked) {
+    if (entry.exactTitle && (entry.artistPartial || entry.durationOk)) {
+      return entry.track;
+    }
+    if (entry.phraseMatch && entry.artistPartial && entry.durationOk) {
+      return entry.track;
+    }
   }
   return null;
 }

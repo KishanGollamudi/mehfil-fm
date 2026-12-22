@@ -166,14 +166,43 @@ function bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, c
         + (albumMatch ? 30 : 0)
         + (durationDifference <= 20 ? 5 : durationDifference > 60 ? -5 : 0)
         + Math.log10(Number(track.playCount) + 1);
-      return { track, score, titleMatch, verified };
+      return { track, score, titleMatch, verified, titleSimilarity };
     })
     .sort((a, b) => b.score - a.score);
 
   return ranked.find((entry) => entry.titleMatch && entry.verified)?.track || null;
 }
 
-async function tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum) {
+function bestMatchingTrackRelaxedTitle(tracks, candidate, cleanTitle, cleanArtist) {
+  const expectedTitle = normalizeText(cleanTitle);
+  const requestedTitle = candidate.title;
+  const requestedArtist = candidate.artist;
+
+  if (!expectedTitle) return null;
+
+  const ranked = tracks
+    .filter((track) => !isNonOriginalVersionStrict(track, requestedTitle, requestedArtist))
+    .map((track) => {
+      const trackTitle = normalizeText(cleanTrackTitle(itemTitle(track)));
+      const exactTitle = trackTitle === expectedTitle;
+      const phraseMatch = trackTitle === expectedTitle
+        || trackTitle.startsWith(`${expectedTitle} `)
+        || trackTitle.endsWith(` ${expectedTitle}`)
+        || trackTitle.includes(` ${expectedTitle} `);
+      const titleSimilarity = exactTitle ? 1.0 : phraseMatch ? 0.95 : 0;
+      return { track, titleSimilarity, exactTitle, phraseMatch };
+    })
+    .sort((a, b) => b.titleSimilarity - a.titleSimilarity);
+
+  // Accept if exact title match OR substring match with >= 0.85 similarity
+  const best = ranked[0];
+  if (best && (best.exactTitle || best.phraseMatch || best.titleSimilarity >= 0.85)) {
+    return best.track;
+  }
+  return null;
+}
+
+async function tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum, onProviderFailure) {
   if (!cleanAlbum || cleanAlbum === cleanTitle) return null;
   const query = `${cleanTitle} ${cleanAlbum}`.trim();
   if (!query) return null;
@@ -183,14 +212,117 @@ async function tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAl
     const match = bestMatchingTrackExtended(matches, candidate, cleanTitle, cleanArtist, cleanAlbum);
     if (match?.audioUrl) return match.audioUrl;
   } catch (error) {
-    // Silently fail - let the caller handle logging
+    onProviderFailure('jiosaavn', 'album-retry search', error);
   }
   return null;
 }
 
-async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate) {
+async function tryJioSaavnTitleOnlyRetry(candidate, cleanTitle, cleanArtist, onProviderFailure) {
+  const query = cleanTitle.trim();
+  if (!query) return null;
+
+  try {
+    const matches = await jiosaavn.search(query, 20);
+    const match = bestMatchingTrackRelaxedTitle(matches, candidate, cleanTitle, cleanArtist);
+    if (match?.audioUrl) return match.audioUrl;
+  } catch (error) {
+    onProviderFailure('jiosaavn', 'title-only retry', error);
+  }
+  return null;
+}
+
+async function tryYouTubeHtmlScrape(cleanTitle, cleanArtist, candidate, onProviderFailure) {
+  const query = `${cleanTitle} ${cleanArtist} official audio`.trim();
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+
+  try {
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+
+    if (!response.ok) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', `HTTP ${response.status}`);
+      return null;
+    }
+
+    const html = await response.text();
+
+    // Extract ytInitialData from HTML
+    const ytInitialDataMatch = html.match(/var ytInitialData = ({.*?});/s) ||
+                               html.match(/window\["ytInitialData"\] = ({.*?});/s);
+    if (!ytInitialDataMatch) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', 'ytInitialData not found in HTML');
+      return null;
+    }
+
+    let initialData;
+    try {
+      initialData = JSON.parse(ytInitialDataMatch[1]);
+    } catch (parseError) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', `JSON parse failed: ${parseError.message}`);
+      return null;
+    }
+
+    // Navigate to video items
+    const contents = initialData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents;
+    if (!contents) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', 'Unexpected HTML structure');
+      return null;
+    }
+
+    const itemSection = contents.find((c) => c.itemSectionRenderer);
+    if (!itemSection?.itemSectionRenderer?.contents) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', 'No itemSectionRenderer contents');
+      return null;
+    }
+
+    const videoItems = itemSection.itemSectionRenderer.contents
+      .filter((c) => c.videoRenderer)
+      .map((c) => c.videoRenderer)
+      .slice(0, 5);
+
+    if (!videoItems.length) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', 'No video results found');
+      return null;
+    }
+
+    const tracks = videoItems.map((item) => {
+      const videoId = item.videoId || '';
+      const title = item.title?.runs?.[0]?.text || item.title?.simpleText || '';
+      const channel = item.longBylineText?.runs?.[0]?.text || item.ownerText?.runs?.[0]?.text || '';
+      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+      const artist = artistsMatch(cleanArtist, channel)
+        ? channel
+        : titleNamesArtist ? cleanArtist : channel;
+      return {
+        id: videoId,
+        title,
+        artist,
+        subtitle: channel,
+        webpageUrl: videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '',
+      };
+    });
+
+    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
+    if (!match?.id) {
+      onProviderFailure('youtube-html', 'YouTube HTML search', 'No matching original track after filtering');
+      return null;
+    }
+
+    return { type: 'youtube', videoId: match.id };
+  } catch (error) {
+    onProviderFailure('youtube-html', 'YouTube HTML search', error);
+    return null;
+  }
+}
+
+async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate, onProviderFailure) {
   const searchQuery = `ytsearch5:${cleanTitle} ${cleanArtist} official audio`.trim();
-  let entries;
 
   try {
     const { execFile } = require('node:child_process');
@@ -198,52 +330,57 @@ async function tryYouTubeVideoId(cleanTitle, cleanArtist, candidate) {
     const execFileAsync = promisify(execFile);
     const binary = process.env.YT_DLP_PATH || 'yt-dlp';
 
-    const { stdout } = await execFileAsync(binary, [
+    const { stdout, stderr } = await execFileAsync(binary, [
       '--dump-json',
       '--no-playlist',
       '--flat-playlist',
       searchQuery,
-    ], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 });
+    ], { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
 
-    entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
+    if (stderr && stderr.trim()) {
+      onProviderFailure('ytdlp-search', 'YouTube videoId lookup', `stderr: ${stderr.trim().slice(0, 500)}`);
+    }
+
+    const entries = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
       try {
         return [JSON.parse(line)];
       } catch {
         return [];
       }
     });
+
+    if (!entries?.length) return null;
+
+    const tracks = entries.map((entry) => {
+      const title = String(entry.title || '');
+      const channel = String(entry.channel || entry.uploader || '');
+      const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
+      const artist = artistsMatch(cleanArtist, channel)
+        ? channel
+        : titleNamesArtist ? cleanArtist : channel;
+      const videoId = String(entry.id || '');
+      const webpageUrl = entry.webpage_url
+        || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
+      return {
+        id: videoId,
+        title,
+        artist,
+        subtitle: channel,
+        webpageUrl,
+      };
+    });
+
+    const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
+    if (!match?.id) return null;
+
+    return { type: 'youtube', videoId: match.id };
   } catch (error) {
+    onProviderFailure('ytdlp-search', 'YouTube videoId lookup', error);
     return null;
   }
-
-  if (!entries?.length) return null;
-
-  const tracks = entries.map((entry) => {
-    const title = String(entry.title || '');
-    const channel = String(entry.channel || entry.uploader || '');
-    const titleNamesArtist = containsPhrase(normalizeText(title), normalizeText(cleanArtist));
-    const artist = artistsMatch(cleanArtist, channel)
-      ? channel
-      : titleNamesArtist ? cleanArtist : channel;
-    const videoId = String(entry.id || '');
-    const webpageUrl = entry.webpage_url
-      || (videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` : '');
-    return {
-      id: videoId,
-      title,
-      artist,
-      subtitle: channel,
-      webpageUrl,
-    };
-  });
-
-  const match = bestMatchingTrackExtended(tracks, candidate, cleanTitle, cleanArtist, '');
-  if (!match?.id) return null;
-
-  return { type: 'youtube', videoId: match.id };
 }
 
-async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate) {
+async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate, onProviderFailure) {
   const apiKey = process.env.YOUTUBE_API_KEY;
   if (!apiKey) return null;
 
@@ -252,7 +389,10 @@ async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate) {
 
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      onProviderFailure('youtube-api', 'YouTube Data API search', `HTTP ${response.status}`);
+      return null;
+    }
     const payload = await response.json();
     const items = payload.items || [];
 
@@ -279,6 +419,7 @@ async function tryYouTubeDataApi(cleanTitle, cleanArtist, candidate) {
 
     return { type: 'youtube', videoId: match.id };
   } catch (error) {
+    onProviderFailure('youtube-api', 'YouTube Data API search', error);
     return null;
   }
 }
@@ -290,16 +431,26 @@ async function extendedFallback(candidate, { onProviderFailure = () => {} } = {}
   const cleanArtist = primaryArtist(candidate.artist || '');
   const cleanAlbum = cleanAlbumTitle(candidate.album);
 
-  // Stage A: Regional album/movie retry on JioSaavn
-  const albumRetryUrl = await tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum);
+  // Stage A: Regional album/movie retry on JioSaavn (title + album)
+  const albumRetryUrl = await tryJioSaavnAlbumRetry(candidate, cleanTitle, cleanArtist, cleanAlbum, onProviderFailure);
   if (albumRetryUrl) return albumRetryUrl;
 
-  // Stage B: YouTube videoId lookup (no audio extraction)
-  // Try YouTube Data API first if key is available, otherwise yt-dlp
-  const youtubeResult = await tryYouTubeDataApi(cleanTitle, cleanArtist, candidate)
-    || await tryYouTubeVideoId(cleanTitle, cleanArtist, candidate);
+  // Stage A2: Relaxed title-only retry for Regional/Folk tracks (Rajasthani, etc.)
+  const titleOnlyUrl = await tryJioSaavnTitleOnlyRetry(candidate, cleanTitle, cleanArtist, onProviderFailure);
+  if (titleOnlyUrl) return titleOnlyUrl;
 
-  if (youtubeResult) return youtubeResult;
+  // Stage B: YouTube videoId lookup (no audio extraction)
+  // Try YouTube Data API first if key is available
+  const youtubeApiResult = await tryYouTubeDataApi(cleanTitle, cleanArtist, candidate, onProviderFailure);
+  if (youtubeApiResult) return youtubeApiResult;
+
+  // Then try yt-dlp
+  const ytdlpResult = await tryYouTubeVideoId(cleanTitle, cleanArtist, candidate, onProviderFailure);
+  if (ytdlpResult) return ytdlpResult;
+
+  // Fallback: YouTube HTML scrape (works on cloud IPs where yt-dlp gets bot-checked)
+  const htmlResult = await tryYouTubeHtmlScrape(cleanTitle, cleanArtist, candidate, onProviderFailure);
+  if (htmlResult) return htmlResult;
 
   return null;
 }

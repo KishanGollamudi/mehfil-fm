@@ -165,10 +165,10 @@ class AudioPlayer {
     this.errorMessage = '';
 
     // Check if we already know this is a YouTube fallback
-    if (track.__youtubeFallback) {
+    if (track.__youtubeFallback && track.__youtubeVideoId) {
       this._usingYouTube = true;
       this._startYouTubePoll();
-      youtubePlayer.loadVideo(track.videoId);
+      youtubePlayer.loadVideo(track.__youtubeVideoId);
       youtubePlayer.setVolume(this.volume);
       window.youtubePlayerCallbacks.onReady = () => {
         youtubePlayer.play();
@@ -199,6 +199,7 @@ class AudioPlayer {
         if (data.type === 'youtube' && data.videoId) {
           // Mark track as YouTube fallback for future plays
           track.__youtubeFallback = true;
+          track.__youtubeVideoId = data.videoId;
           this._usingYouTube = true;
           this._startYouTubePoll();
           youtubePlayer.loadVideo(data.videoId);

@@ -222,7 +222,8 @@ function rankScore(item, kind, query, hasProperCasedVariant) {
   if (normalizedQuery && normalizedArtist === normalizedQuery) score += 60;
   score += Math.log10(popularity + 1) * 25;
 
-  if ((source === 'jiosaavn' || source === 'deezer')) score += 2;
+  if (source === 'jiosaavn') score += 60;
+  else if (source === 'deezer') score += 2;
   if (normalizedQuery && normalizeText(item.album?.title || item.album) === normalizedQuery) score += 2;
   if (itemArtwork(item)) score += 1;
   if (Number(item.duration) > 0) score += 1;
